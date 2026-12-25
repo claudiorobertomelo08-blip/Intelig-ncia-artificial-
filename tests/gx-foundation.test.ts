@@ -361,12 +361,21 @@ describe('GX-IA-EX — Missão 01 (Fundação Técnica endurecida)', () => {
       emitido_em: new Date().toISOString(),
     };
 
+    const approver = makeOperator('aprov_01', 'aprovador_humano', [
+      'status:read',
+      'tasks:read',
+      'tasks:approve_class_b',
+      'audit:read',
+    ]);
+
     const unknownTool = await registry.execute({
       ferramentaId: 'ferramenta_inexistente',
       consumer,
       operation,
       ticket: validTicket,
       argumentos: { proposta: 'ok' },
+      operator: approver,
+      usuarioRef: 'aprov_01',
     });
     assert.equal(unknownTool.ok, false);
 
@@ -376,6 +385,8 @@ describe('GX-IA-EX — Missão 01 (Fundação Técnica endurecida)', () => {
       operation,
       ticket: { ...validTicket, produto_id: 'outro_produto' },
       argumentos: { proposta: 'ok' },
+      operator: approver,
+      usuarioRef: 'aprov_01',
     });
     assert.equal(badTicket.ok, false);
 
@@ -385,6 +396,8 @@ describe('GX-IA-EX — Missão 01 (Fundação Técnica endurecida)', () => {
       operation,
       ticket: validTicket,
       argumentos: { comando_shell: 'rm -rf /' },
+      operator: approver,
+      usuarioRef: 'aprov_01',
     });
     assert.equal(unexpectedArg.ok, false);
 
@@ -394,6 +407,8 @@ describe('GX-IA-EX — Missão 01 (Fundação Técnica endurecida)', () => {
       operation,
       ticket: validTicket,
       argumentos: { proposta: 'sk-SECRETTOOLARG1234567890ABCDEF' },
+      operator: approver,
+      usuarioRef: 'aprov_01',
     });
     assert.equal(secretArg.ok, false);
 
@@ -405,6 +420,8 @@ describe('GX-IA-EX — Missão 01 (Fundação Técnica endurecida)', () => {
       operation,
       ticket: validTicket,
       argumentos: { proposta: 'Notificação sintética revisada.' },
+      operator: approver,
+      usuarioRef: 'aprov_01',
     });
     assert.equal(forgedClassB.ok, false);
     assert.equal(forgedClassB.executado, false);

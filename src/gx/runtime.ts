@@ -35,7 +35,10 @@ import {
   SimulatedQwenProvider,
 } from './layers/07-modelo-qwen.ts';
 import { IsolatedMemoryBoundary } from './layers/08-memoria-conhecimento.ts';
-import { ControlledToolRegistry } from './layers/09-ferramentas.ts';
+import {
+  type ControlledToolRegistry,
+  createControlledToolRegistry,
+} from './layers/09-ferramentas.ts';
 import { SanitizedAuditLog } from './layers/10-auditoria-validacao.ts';
 import { runQualitySuite } from './quality/quality-suite.ts';
 
@@ -81,7 +84,8 @@ export class GxEngine {
 
     this.policy = new IndependentPolicyEngine();
     this.memory = new IsolatedMemoryBoundary();
-    this.tools = new ControlledToolRegistry();
+    const toolPair = createControlledToolRegistry();
+    this.tools = toolPair.registry;
     this.audit = new SanitizedAuditLog(this.serverConfig.auditBufferSize);
     this.ollamaAdapter = new OllamaRuntimeAdapter({
       baseUrl: this.serverConfig.ollamaBaseUrl,
@@ -98,6 +102,7 @@ export class GxEngine {
       memory: this.memory,
       tools: this.tools,
       audit: this.audit,
+      ticketIssuer: toolPair.ticketIssuer,
       provider: mode === 'ollama' ? this.ollamaProvider : this.simulatedProvider,
       config: {
         maxConcurrency: this.serverConfig.maxConcurrency,

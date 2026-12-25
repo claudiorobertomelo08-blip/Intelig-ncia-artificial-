@@ -1,145 +1,95 @@
 # Relatório Técnico — Missão 03 (Catálogo de Ferramentas e Execução Controlada)
 
-## 1. Identificação e baseline
+## 1. Identificação e histórico de baseline
 
 - **Produto:** GX-IA-EX — Inteligência Própria (Grupo X Soluções Tecnológicas de Impacto)
 - **Repositório operacional oficial:** `claudiorobertomelo08-blip/Intelig-ncia-artificial-` (branch `main`, intencionalmente público por decisão expressa do fundador)
-- **Baseline de código anterior à Missão 03:** `c04b97df0cfd0aac4cad5e4f16629db3e198501d` (Missão 02)
+- **Baseline sincronizada anterior a esta correção:** `01b8beb4bfbd2bef44eff8f3d1af51a9ea4c83bb` (entrega principal e primeira correção de `execute()` da Missão 03 já sincronizadas no GitHub)
+- **Baseline anterior à Missão 03:** `c04b97df0cfd0aac4cad5e4f16629db3e198501d` (Missão 02)
 - **Referência documental oficial:** `claudiorobertomelo08-blip/GX-ia-ex-` (`main @ 4bb4473`, pasta `docs/00..18` + `registro-de-transferencia.md` preservada integralmente)
-- **Status desta rodada:** implementada, endurecida e validada **no workspace local**; **não sincronizada no GitHub** (aguarda revisão do ChatGPT e sincronização/decisão do fundador)
-
-> **Correção documental aplicada em paralelo (Parte 1):** apenas o arquivo `docs-missao-02/RELATORIO-MISSAO-02.md` foi ajustado para registrar `c04b97df0cfd0aac4cad5e4f16629db3e198501d` (`c04b97d`) como o commit que contém a Missão 02 (identificando `978d535` como baseline anterior) e remover a sincronização manual daquela rodada da lista de pendências do fundador.
+- **Situação desta rodada:** última correção técnica de segurança aplicada e validada **no workspace local**, aguardando revisão e sincronização manual pelo fundador no repositório oficial (nenhum commit, push, merge, publicação ou deploy executado pelo assistente)
 
 ---
 
-## 2. Correção final de segurança em `execute()` (auditoria + endurecimento)
+## 2. Correções de segurança desta rodada (a partir de `01b8beb`)
 
-### 2.1. Problema identificado
-Na auditoria do mecanismo de autorização de ferramentas (`ToolAuthorizationTicket`, `src/gx/layers/05-nucleo-orquestracao.ts`, `src/gx/security/operator-auth.ts` e `src/gx/layers/09-ferramentas.ts`), foi confirmado que:
-- `ToolAuthorizationTicket` era apenas um objeto declarativo sem `ticket_id`, sem `usuario_ref`, sem `expira_em`, sem vínculo com registro interno imutável e sem controle anti-replay.
-- `ControlledToolRegistry.execute()` considerava um ticket Classe B autorizado apenas porque campos declarativos como `aprovado_por_operador_id`, `metodo_autenticacao`, `produto_id`, `operacao_id` e `ferramenta_id` estavam preenchidos — um chamador podia forjar um objeto literal e obter `ok: true, executado: true` em `simulador_notificacao_externa`.
-- Não existia (e continua não existindo) autoridade externa confiável e homologada (OIDC/mTLS/IdP ou autoridade criptográfica de aprovação) para comprovar autorizações Classe B; o único provedor funcional é `LocalDevSessionAuthProvider` (`homologadoParaProducao = false`).
-- `execute()` utilizava uma função legada mais fraca (`validateArguments`) em vez do validador estrito de esquema (`validateParametersAgainstSchema`).
-- Dois testes antigos de `tests/gx-foundation.test.ts` (linhas 201–214 e 353–408) esperavam sucesso em execução Classe B com objeto declarativo / sessão sintética.
+### 2.1. Autorização RBAC obrigatória em `execute()` (eliminação de bypass por `operator` / `usuarioRef` ausente)
+- **Lacuna anterior:** em `src/gx/layers/09-ferramentas.ts`, os campos `operator` e `usuarioRef` eram opcionais; quando omitidos (`undefined`), a verificação RBAC e a coerência de usuário podiam ser puladas.
+- **Correção aplicada:**
+  - `operator: AuthenticatedOperator` e `usuarioRef: string` agora são **obrigatórios** em `ToolExecutionInput` (com verificação em tempo de execução contra `undefined`, `null`, tipo inválido ou string vazia).
+  - Nova função `validateAuthenticatedOperator(operator, tool)` garante: formato seguro de `operador_id`, função reconhecida em `ROLE_PERMISSIONS`, `metodo_autenticacao` válido, `autenticada_em` ISO válido, lista de `permissoes` não vazia **sem permissões estranhas à função** (impede inflação de privilégios declarativa), exigência de `tool.permissoes_operador_minimas.length > 0` e verificação de todas as permissões via `operatorHasPermission`.
+  - Coerência de usuário obrigatória: `usuarioRef` deve coincidir exatamente com `verified.usuario_ref` do ticket; em Classe `A`, `verifiedOperator.operador_id === verified.usuario_ref` **sem exceção cross-user para `administrador_governanca`**.
+  - Em `src/gx/layers/05-nucleo-orquestracao.ts`, `executeApprovedTask` também falha fechado (*fail-closed*) se `!this.#ticketIssuer || !approvedOperator`.
 
-### 2.2. Correção adotada (sem assinatura improvisada)
-1. **Contrato estrutural (`src/gx/types/contracts.ts`):** `ToolAuthorizationTicket` estendido com `ticket_id`, `usuario_ref` e `expira_em` (mantendo retrocompatibilidade de tipo, porém exigidos em tempo de execução).
-2. **Registro interno imutável de uso único (`src/gx/layers/09-ferramentas.ts`):**
-   - `ControlledToolRegistry` mantém `#issuedTickets` (privado em memória, limite de 256 entradas) alimentado exclusivamente por `issueInternalTicket(...)` — chamado em `src/gx/layers/05-nucleo-orquestracao.ts`.
-   - Nenhuma assinatura criptográfica improvisada foi criada: o controle interno garante origem do processo, integridade contra adulteração, validade/expiração (`expira_em_ms`) e uso único síncrono (**anti-replay**).
-3. **Ordem estrita de verificação em `execute()`:**
-   1. Catálogo (nega ferramenta desconhecida).
-   2. Classe `C` / risco `proibido` (sempre bloqueada).
-   3. Trava `exige_aprovacao_fundador` (bloqueada; apenas `dry-run`).
-   4. `verifyAndConsumeTicket(ticket)`: rejeita ticket ausente/forjado, campos inesperados, desconhecido, reutilizado (anti-replay), expirado ou adulterado.
-   5. Isolamento por produto consumidor.
-   6. Vínculo estrito com operação e ferramenta autorizadas.
-   7. Vínculo `usuario_ref` e contexto.
-   8. RBAC efetivo do operador autenticado via `operatorHasPermission` (`src/gx/security/operator-auth.ts`), preservando segregação de funções em Classe B e vínculo `operador_id === usuario_ref` para não-admin em Classe A.
-   9. Validação estrita de parâmetros via `validateParametersAgainstSchema` (função legada `validateArguments` removida) + varredura de segredos C4.
-   10. **Bloqueio por padrão (`default deny`) em Classe B:** valida presença/permissão `tasks:approve_class_b` do aprovador em `ROLE_PERMISSIONS`, rejeita `sessao_dev_efemera` e **nega incondicionalmente** mesmo que o chamador declare `provedor_externo`, pois não existe autoridade externa verificável configurada nesta missão.
-   11. **Classe A:** somente simulação local (`simulado: true`, `efeito_externo_real: false`, `nao_confiavel: true`, `origem: 'ferramenta_simulada'`).
-4. **Atualização de regressão (`tests/gx-foundation.test.ts`):** os dois casos antigos que esperavam sucesso Classe B com ticket declarativo/sem autoridade real foram atualizados para comprovar o novo contrato *fail-closed* (`default deny`), mantendo todas as demais verificações de 403/409/404, Camada 10 pré-ferramenta e segredos C4.
+### 2.2. Encapsulamento da emissão de tickets internos (remoção de `issueInternalTicket()` público)
+- **Lacuna anterior:** `issueInternalTicket()` era método público na classe `ControlledToolRegistry`, permitindo que qualquer chamador com referência à instância fabricasse tickets.
+- **Correção aplicada:**
+  - Removido completamente qualquer método público de emissão de `ControlledToolRegistry`.
+  - Substituído por:
+    - Símbolo privado de módulo não exportado (`INTERNAL_ISSUER_HANDSHAKE`), impedindo vinculação externa arbitrária no construtor.
+    - Campo e métodos ECMAScript verdadeiramente privados (`#issuedTickets`, `#mintInternalTicket`, `#verifyAndConsumeTicket`) em `ControlledToolRegistry`.
+    - Fábrica `createControlledToolRegistry()` retornando `{ registry, ticketIssuer }` (capacidade congelada vinculada exclusivamente ao `#issuedTickets` daquele `registry`).
+    - `GxEngine` (`src/gx/runtime.ts`) entrega `ticketIssuer` apenas ao construtor de `GxOrchestrator`, que o guarda em campo privado `#ticketIssuer` (invisível e inacessível externamente).
+    - Nenhuma string, booleano ou objeto declarativo concede capacidade de emissão; tickets de outra instância são rejeitados como desconhecidos.
+  - Mantidos integralmente: integridade por comparação estrita contra o registro interno imutável, expiração por relógio real, consumo único síncrono (**anti-replay**), `default deny` incondicional para Classe `B`, bloqueio absoluto de Classe `C` e trava `exige_aprovacao_fundador`.
 
 ---
 
-## 3. Resumo dos recursos da Missão 03
+## 3. Arquivos modificados nesta correção
 
-- **Catálogo tipado (5 ferramentas sintéticas, `efeito_externo_real: false`, `execucao_automatica_permitida: false`):**
-  - `resumo_estruturado_interno` (Classe `A`, risco `baixo`, simulação local / dry-run)
-  - `classificador_texto_interno` (Classe `A`, risco `baixo`, simulação local / dry-run)
-  - `simulador_notificacao_externa` (Classe `B`, risco `alto`, execução bloqueada por `default deny`)
-  - `preparador_alteracao_sensivel` (Classe `B`, risco `alto`, `exige_aprovacao_fundador: true`, apenas `dry-run`)
-  - `exportacao_cruzada_proibida` (Classe `C`, risco `proibido`, bloqueada em `dry-run` e `execute()`)
-- **API e auditoria sanitizada (`server.ts`):** `GET /api/gx/v1/tools` (`status:read`), `POST /api/gx/v1/tools/dry-run` (`tasks:submit`) e evento `decisao_ferramenta` sem gravar valores brutos dos parâmetros.
-- **Console técnico (`src/components/ToolsView.tsx`, `src/components/types.ts`, `src/App.tsx`):** aba **Ferramentas (dry-run)** com catálogo e simulador das 8 verificações independentes.
+Apenas estes **6 arquivos** foram alterados a partir de `01b8beb4bfbd2bef44eff8f3d1af51a9ea4c83bb`:
 
----
-
-## 4. Arquivos criados e modificados
-
-### Criados
-- `src/components/ToolsView.tsx`
-- `tests/gx-tools-mission03.test.ts`
-- `docs-missao-03/RELATORIO-MISSAO-03.md`
-
-### Modificados
-- `docs-missao-02/RELATORIO-MISSAO-02.md` (exclusivamente Parte 1)
-- `src/gx/types/contracts.ts` (`decisao_ferramenta` + `ticket_id`, `usuario_ref`, `expira_em` em `ToolAuthorizationTicket`)
-- `src/gx/layers/09-ferramentas.ts` (catálogo tipado, schema estrito, `prepareDryRun`, `issueInternalTicket`, `verifyAndConsumeTicket`, remoção de `validateArguments`, `default deny` Classe B)
-- `src/gx/layers/05-nucleo-orquestracao.ts` (uso de `issueInternalTicket` e envio de `operator` e `usuarioRef` em `execute`)
-- `server.ts` (`GET /api/gx/v1/tools` e `POST /api/gx/v1/tools/dry-run` com auditoria sanitizada)
-- `src/components/types.ts` (`'ferramentas'` em `NavSection`)
-- `src/App.tsx` (navegação e renderização de `ToolsView`)
-- `package.json` (`scripts.test:gx` incluindo `tests/gx-tools-mission03.test.ts`)
-- `tests/gx-foundation.test.ts` (2 asserções antigas atualizadas para o contrato *fail-closed* Classe B)
+1. `src/gx/layers/09-ferramentas.ts` (`validateAuthenticatedOperator`, `operator`/`usuarioRef` obrigatórios sem exceção admin cross-user em Classe A, remoção de `issueInternalTicket()` público, símbolo privado + `#mintInternalTicket` + `#verifyAndConsumeTicket`, `createControlledToolRegistry()`)
+2. `src/gx/layers/05-nucleo-orquestracao.ts` (campo privado `#ticketIssuer`, bloqueio *fail-closed* se `#ticketIssuer` ou `approvedOperator` ausente)
+3. `src/gx/runtime.ts` (uso de `createControlledToolRegistry()` e passagem exclusiva de `ticketIssuer` para `GxOrchestrator`)
+4. `tests/gx-foundation.test.ts` (adequação das 5 chamadas do teste da Camada 09 ao novo contrato obrigatório de `operator` e `usuarioRef`, mantendo todas as asserções de bloqueio)
+5. `tests/gx-tools-mission03.test.ts` (migração para `createControlledToolRegistry()`, obrigatoriedade de `operator`/`usuarioRef` e adição dos testes `T21`–`T26`)
+6. `docs-missao-03/RELATORIO-MISSAO-03.md` (atualização deste fechamento técnico)
 
 ---
 
-## 5. Resultados reais das verificações
+## 4. Testes executados e resultados reais
 
-- **Suíte completa (`npm run test:gx`):** **40/40 aprovados**, 0 falhas, 0 cancelados, 0 pulados
+- **Suíte completa (`npm run test:gx`):** **46/46 aprovados**, 0 falhas, 0 cancelados, 0 pulados
   - Missão 01 (`tests/gx-foundation.test.ts`): **13/13**
   - Missão 02 (`tests/gx-runtime-mission02.test.ts`): **7/7**
-  - Missão 03 (`tests/gx-tools-mission03.test.ts`): **20/20** (`T01..T20`)
-- **`npm run test:gx:live`:** `SKIP` limpo offline (`GX_RUN_LIVE_OLLAMA_TESTS` desativado; nenhuma inferência real executada).
+  - Missão 03 (`tests/gx-tools-mission03.test.ts`): **26/26** (`T01`–`T26`)
+- **`npm run test:gx:live`:** `SKIP` limpo offline (`GX_RUN_LIVE_OLLAMA_TESTS` desativado; nenhuma conexão ou inferência real simulada).
 - **Build (`vite build` via `compile_applet`):** sucesso.
 - **TypeScript / lint (`tsc --noEmit` via `lint_applet`):** sucesso, 0 erros.
 - **Dependências (`bun install --frozen-lockfile`):** sem alterações (`242` pacotes).
 - **Auditoria de dependências (`bun audit`):** `No vulnerabilities found` (`212` pacotes).
-- **Varredura de `@google/genai`, `GEMINI_API_KEY` e segredos reais** (executada na etapa anterior da Missão 03; nenhum manifesto ou dependência alterado desde então): zero `@google/genai`/`GEMINI_API_KEY` e zero segredos reais (apenas fixtures sintéticas de teste).
-- **Smoke tests HTTP ao vivo anteriores (`http://127.0.0.1:3000`, `preview_externo`):** `/` `200`, `/api/gx/v1/health` `200`, `GET /api/gx/v1/tools` sem auth `401` e com `observador` `200` (5 ferramentas, `efeito_externo_real: false`, zero produtos reais), `POST /api/gx/v1/tools/dry-run` sem auth `401` e com `observador` `403`, logout `200`.
 
-### Cobertura dos 12 cenários obrigatórios de rejeição + caminho positivo
-| Requisito | Teste | Resultado |
+### Cobertura obrigatória desta correção (`T01`–`T26`)
+| Cenário | Teste | Resultado |
 | --- | --- | --- |
-| 1. Ticket forjado | `T12` (+ `gx-foundation` teste 8) | Rejeitado (`ok: false`, `executado: false`) |
-| 1b. Ticket adulterado (integridade) | `T13` | Rejeitado (`integridade`) |
-| 2. Ticket expirado (relógio real) | `T14` | Rejeitado (`expirado`) |
-| 3. Ticket reutilizado (anti-replay) | `T15` | 1ª simulação Classe A aceita; 2ª rejeitada (`anti-replay`) |
-| 4. Aprovador inexistente ou não autorizado | `T16` | Rejeitado (sem aprovador, função sem `tasks:approve_class_b`, `sessao_dev_efemera` e `provedor_externo` falso → `default deny`) |
-| 5. Operador autenticado sem permissão | `T17` | Rejeitado (`observador` sem `tasks:submit`) |
-| 6. Ticket de outro produto | `T18` | Rejeitado |
-| 7. Ticket de outra operação | `T18` | Rejeitado |
-| 8. Ticket de outra ferramenta | `T18` | Rejeitado |
-| 9. Usuário ou contexto incompatível | `T18` | Rejeitado |
-| 10. Parâmetros inválidos | `T03`, `T19` | Rejeitado |
-| 11. Tentativa de executar Classe C | `T10` | Rejeitado (`dry-run` e `execute`) |
-| 12. Contorno de aprovação do fundador | `T09` | Rejeitado em `execute()` (apenas `dry-run` com pendências) |
-| Caminho positivo permitido | `T08`, `T20` | Somente simulação local Classe A (`simulado: true`, `efeito_externo_real: false`) |
+| Classe A sem operador (`undefined`/`null`) | `T21` | Bloqueada (`ok: false`, `executado: false`) |
+| Classe A com operador sem permissão ou permissões infladas | `T17`, `T22` | Bloqueada |
+| Operador associado a usuário diferente (incl. admin em Classe A) | `T18`, `T23` | Bloqueada |
+| Contexto `usuarioRef` ausente ou vazio | `T24` | Bloqueada |
+| Emissão de ticket fora do núcleo autorizado / cross-registry / símbolo falso | `T25` | Bloqueada (`issueInternalTicket` e `ticketIssuer` ausentes; ticket de outra instância rejeitado) |
+| Ticket falsificado ou adulterado | `T12`, `T13` | Bloqueado |
+| Ticket expirado (relógio real) | `T14` | Bloqueado |
+| Reutilização de ticket (anti-replay) | `T15` | 1ª simulação Classe A aceita; 2ª bloqueada |
+| Classe B sem autoridade externa confiável (`default deny`) | `T16` (+ `gx-foundation` 6 e 8) | Permanece bloqueada |
+| Classe C | `T10` | Permanece bloqueada |
+| Aprovação obrigatória do fundador (mesmo com ticket e operador válidos) | `T09`, `T26` | Permanece bloqueada em `execute()` (apenas `dry-run`) |
+| Regressão positiva permitida (simulação local Classe A) | `T08`, `T20` | `simulado: true`, `efeito_externo_real: false` |
 
 ---
 
-## 6. Diferença entre simulação local e validação real + limitações remanescentes
+## 5. Limitações que permanecem abertas
 
-- **Simulação local (comprovada nesta missão):** `issueInternalTicket` + `#issuedTickets` garantem integridade em memória dentro do mesmo processo Node.js, expiração, uso único (anti-replay), isolamento de escopo, validação estrita de esquema, RBAC por função e `default deny` incondicional para Classe B e Classe C.
-- **Validação real (NÃO existente / NÃO comprovada):** ainda não há provedor de identidade homologado para produção (OIDC/mTLS/IdP), não há autoridade criptográfica/externa verificável de aprovação humana, não há registro persistente anti-replay entre reinícios/réplicas e não há runtime Ollama + `qwen3:8b` conectado. Nenhum mock foi usado para alegar autenticação, autorização ou integração real.
-- **Smoke test HTTP com `tasks:submit`:** no perfil `preview_externo` sem `GX_DEV_OPERATOR_TOKEN` (≥ 16 chars), apenas `observador` é permitido ao vivo; portanto o fluxo autenticado de `POST /api/gx/v1/tools/dry-run` e os caminhos de `execute()` foram comprovados via testes automatizados locais.
-
----
-
-## 7. Situação final da Missão 03
-
-- **Conclusão técnica no escopo seguro da Missão 03 (catálogo sintético + `dry-run` + `execute()` com *fail-closed* / *default deny*):** **SIM**, a Missão 03 pode ser considerada **tecnicamente concluída para este estágio de fundação local**, pois todos os controles obrigatórios foram implementados, comprovados por 40/40 testes automatizados, build, TypeScript e auditoria, e **nenhuma execução Classe B, Classe C ou ação do fundador pode ocorrer sem autoridade confiável**.
-- **Prontidão para execução real / produção / Classe B liberada:** **NÃO** (permanece bloqueada até decisão e homologação do fundador).
+- **Tickets e capacidade em memória (processo único Node.js):** o encapsulamento via `#issuedTickets`, `#ticketIssuer` e símbolo privado impede falsificação pela API pública e por objetos declarativos, mas **não substitui** isolamento entre processos, armazenamento persistente anti-replay nem assinatura/autoridade criptográfica externa em produção.
+- **Ausência de identidade corporativa externa homologada:** não há OIDC/mTLS/IdP nem autoridade externa verificável de aprovação humana (motivo pelo qual Classe `B` permanece em `default deny`).
+- **Ausência de runtime real conectado:** Ollama + `qwen3:8b` não estão instalados/conectados nesta instância (`test:gx:live` permanece `SKIP`).
+- **Ausência de integração com produtos reais:** ARKA EX, Gospel X, PET X e demais produtos não estão conectados; nenhuma ferramenta executa efeito externo real.
+- **Não homologado para produção / publicação externa.**
 
 ---
 
-## 8. Arquivos para sincronização manual pelo fundador
+## 6. Encerramento técnico interno e sincronização manual
 
-A partir de `main @ c04b97df0cfd0aac4cad5e4f16629db3e198501d` em `claudiorobertomelo08-blip/Intelig-ncia-artificial-`, sincronize estes **12 arquivos** (sem `node_modules/`, `dist/` ou `.env` reais):
-
-1. `docs-missao-02/RELATORIO-MISSAO-02.md`
-2. `src/gx/types/contracts.ts`
-3. `src/gx/layers/05-nucleo-orquestracao.ts`
-4. `src/gx/layers/09-ferramentas.ts`
-5. `server.ts`
-6. `src/components/types.ts`
-7. `src/components/ToolsView.tsx`
-8. `src/App.tsx`
-9. `package.json`
-10. `tests/gx-foundation.test.ts`
-11. `tests/gx-tools-mission03.test.ts`
-12. `docs-missao-03/RELATORIO-MISSAO-03.md`
-
-Nenhum commit, push, merge, publicação ou deploy foi realizado pelo assistente. Missão 04 não iniciada.
+- **Status interno da Missão 03:** pronta para **encerramento técnico interno** no estágio de fundação local com simulação controlada Classe `A` e bloqueio *fail-closed* para Classe `B`, Classe `C` e ações do fundador.
+- **Não autorizado / não realizado:** Missão 04 não iniciada; Ollama/Qwen não instalados; nenhuma infraestrutura, credencial ou integração real criada; nenhum deploy, publicação, commit, push ou merge realizado.
+- **Sincronização manual pelo fundador:** a partir de `main @ 01b8beb4bfbd2bef44eff8f3d1af51a9ea4c83bb`, sincronize exclusivamente os **6 arquivos** listados na seção 3 (sem `node_modules/`, `dist/` ou `.env` reais).

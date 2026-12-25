@@ -67,10 +67,10 @@ export interface ToolExecutionInput {
   operation: OperationSpec;
   ticket: ToolAuthorizationTicket;
   argumentos: Record<string, unknown>;
-  /** Operador autenticado da chamada (opcional para simulação Classe A interna; verificado quando presente). */
-  operator?: AuthenticatedOperator | null;
-  /** Usuário do contexto atual (verificado contra o vínculo usuario_ref do ticket). */
-  usuarioRef?: string;
+  /** Operador autenticado obrigatório — ausência bloqueia a execução (fail-closed). */
+  operator: AuthenticatedOperator;
+  /** Usuário de contexto obrigatório — deve corresponder ao ticket e (na Classe A) ao operador. */
+  usuarioRef: string;
 }
 
 export interface IssueInternalTicketInput {
@@ -83,6 +83,19 @@ export interface IssueInternalTicketInput {
   /** TTL em milissegundos (padrão: 60s). */
   ttlMs?: number;
 }
+
+/**
+ * Capacidade exclusiva de emissão de tickets vinculada à instância do registry.
+ * Mantida em campo privado (#ticketIssuer) pelo GxOrchestrator; nunca exposta em
+ * métodos públicos da instância de ControlledToolRegistry.
+ */
+export interface InternalTicketIssuer {
+  issue(input: IssueInternalTicketInput): Readonly<ToolAuthorizationTicket>;
+}
+
+/** Símbolo privado de módulo (não exportado) para impedir vinculação externa arbitrária. */
+const INTERNAL_ISSUER_HANDSHAKE = Symbol('gx.tools.internal_issuer_handshake');
+const SAFE_IDENTITY_RE = /^[a-zA-Z0-9._:-]{3,64}$/;
 
 interface StoredInternalTicket {
   readonly ticket_id: string;
@@ -420,15 +433,118 @@ function findAuthorityKey(obj: Record<string, unknown>): string | null {
   return null;
 }
 
+function validateAuthenticatedOperator(
+  operator: unknown,
+  tool: ToolSpec,
+): { ok: true; operator: AuthenticatedOperator } | { ok: false; motivo: string } {
+  if (!operator || typeof operator !== 'object' || Array.isArray(operator)) {
+    return {
+      ok: false,
+      motivo: 'Execução bloqueada: operador autenticado obrigatório ausente.',
+    };
+  }
+
+  const candidate = operator as Record<string, unknown>;
+  const operadorId = typeof candidate.operador_id === 'string' ? candidate.operador_id.trim() : '';
+  if (!SAFE_IDENTITY_RE.test(operadorId)) {
+    return {
+      ok: false,
+      motivo: 'Execução bloqueada: identificador do operador autenticado inválido.',
+    };
+  }
+
+  const funcao = typeof candidate.funcao === 'string' ? candidate.funcao : '';
+  if (!Object.prototype.hasOwnProperty.call(ROLE_PERMISSIONS, funcao)) {
+    return {
+      ok: false,
+      motivo: 'Execução bloqueada: função (RBAC) do operador não reconhecida.',
+    };
+  }
+  const roleKey = funcao as AuthenticatedOperator['funcao'];
+  const allowedForRole = ROLE_PERMISSIONS[roleKey];
+
+  const metodo = candidate.metodo_autenticacao;
+  if (metodo !== 'sessao_dev_efemera' && metodo !== 'provedor_externo') {
+    return {
+      ok: false,
+      motivo: 'Execução bloqueada: método de autenticação do operador inválido.',
+    };
+  }
+
+  const autenticadaEm = typeof candidate.autenticada_em === 'string' ? candidate.autenticada_em : '';
+  if (!autenticadaEm || !Number.isFinite(Date.parse(autenticadaEm))) {
+    return {
+      ok: false,
+      motivo: 'Execução bloqueada: carimbo autenticada_em do operador inválido.',
+    };
+  }
+
+  if (!Array.isArray(candidate.permissoes) || candidate.permissoes.length === 0) {
+    return {
+      ok: false,
+      motivo: 'Execução bloqueada: lista de permissões do operador ausente ou vazia.',
+    };
+  }
+
+  for (const p of candidate.permissoes) {
+    if (typeof p !== 'string' || !allowedForRole.includes(p as OperatorPermission)) {
+      return {
+        ok: false,
+        motivo: 'Execução bloqueada: permissões declaradas incompatíveis com a função do operador.',
+      };
+    }
+  }
+
+  if (tool.permissoes_operador_minimas.length === 0) {
+    return {
+      ok: false,
+      motivo: 'Execução bloqueada: ferramenta sem permissões mínimas configuradas (default deny).',
+    };
+  }
+
+  const typedOperator: AuthenticatedOperator = {
+    operador_id: operadorId,
+    funcao: roleKey,
+    permissoes: [...(candidate.permissoes as OperatorPermission[])],
+    metodo_autenticacao: metodo,
+    autenticada_em: autenticadaEm,
+  };
+
+  const missingPerm = tool.permissoes_operador_minimas.find(
+    (perm) => !operatorHasPermission(typedOperator, perm),
+  );
+  if (missingPerm) {
+    return {
+      ok: false,
+      motivo: `Operador autenticado sem permissão necessária (${missingPerm}).`,
+    };
+  }
+
+  return { ok: true, operator: typedOperator };
+}
+
 export class ControlledToolRegistry {
   /**
-   * Registro interno em memória de tickets emitidos por este próprio núcleo.
-   * Impede falsificação por objetos declarativos, expiração e reutilização (anti-replay).
+   * Registro interno privado em memória de tickets emitidos exclusivamente via
+   * capacidade #mintInternalTicket entregue por createControlledToolRegistry().
+   * NÃO há método público de emissão nesta classe.
    * NÃO constitui autoridade criptográfica nem habilita execução real de Classe B.
    */
   readonly #issuedTickets = new Map<string, StoredInternalTicket>();
 
-  issueInternalTicket(input: IssueInternalTicketInput): Readonly<ToolAuthorizationTicket> {
+  constructor(
+    handshake?: symbol,
+    onIssuerBound?: (issuer: InternalTicketIssuer) => void,
+  ) {
+    if (handshake === INTERNAL_ISSUER_HANDSHAKE && typeof onIssuerBound === 'function') {
+      const issuer: InternalTicketIssuer = Object.freeze({
+        issue: (input: IssueInternalTicketInput) => this.#mintInternalTicket(input),
+      });
+      onIssuerBound(issuer);
+    }
+  }
+
+  #mintInternalTicket(input: IssueInternalTicketInput): Readonly<ToolAuthorizationTicket> {
     const now = Date.now();
     const rawTtl =
       typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs) && input.ttlMs > 0
@@ -478,7 +594,7 @@ export class ControlledToolRegistry {
     });
   }
 
-  private verifyAndConsumeTicket(ticket: unknown):
+  #verifyAndConsumeTicket(ticket: unknown):
     | { ok: true; record: StoredInternalTicket }
     | { ok: false; motivo: string } {
     if (!ticket || typeof ticket !== 'object' || Array.isArray(ticket)) {
@@ -962,14 +1078,27 @@ export class ControlledToolRegistry {
       );
     }
 
-    // 3. Autenticidade, integridade, expiração e uso único (anti-replay) do ticket interno
-    const ticketCheck = this.verifyAndConsumeTicket(ticket);
+    // 3. Operador autenticado e RBAC obrigatórios em TODAS as classes (nunca bypass se ausente)
+    const opCheck = validateAuthenticatedOperator(operator, tool);
+    if (!opCheck.ok) {
+      return deny(opCheck.motivo);
+    }
+    const verifiedOperator = opCheck.operator;
+
+    // 4. Contexto de usuário obrigatório (usuarioRef)
+    const safeUsuarioRef = typeof usuarioRef === 'string' ? usuarioRef.trim() : '';
+    if (!SAFE_IDENTITY_RE.test(safeUsuarioRef)) {
+      return deny('Execução bloqueada: contexto usuarioRef obrigatório ausente ou inválido.');
+    }
+
+    // 5. Autenticidade, integridade, expiração e uso único (anti-replay) do ticket interno
+    const ticketCheck = this.#verifyAndConsumeTicket(ticket);
     if (!ticketCheck.ok) {
       return deny(ticketCheck.motivo);
     }
     const verified = ticketCheck.record;
 
-    // 4. Isolamento por produto consumidor
+    // 6. Isolamento por produto consumidor
     if (
       !consumer?.ativo ||
       !tool.produtos_autorizados.includes(consumer.produto_id) ||
@@ -979,7 +1108,7 @@ export class ControlledToolRegistry {
       return deny('Produto consumidor incompatível ou fora do escopo autorizado da ferramenta.');
     }
 
-    // 5. Vínculo estrito com operação e ferramenta autorizadas
+    // 7. Vínculo estrito com operação e ferramenta autorizadas
     if (
       !operation ||
       !consumer.operacoes_autorizadas.includes(operation.operacao_id) ||
@@ -990,47 +1119,28 @@ export class ControlledToolRegistry {
       return deny('Ticket ou operação incompatível com a ferramenta autorizada.');
     }
 
-    // 6. Vínculo de usuário e contexto
-    if (!/^[a-zA-Z0-9._:-]{3,64}$/.test(verified.usuario_ref)) {
-      return deny('Usuário associado ao ticket ausente ou fora do padrão seguro.');
-    }
-    if (usuarioRef !== undefined && usuarioRef.trim() !== verified.usuario_ref) {
+    // 8. Coerência estrita de usuário entre contexto, ticket e operador (sem exceção admin em Classe A)
+    if (!SAFE_IDENTITY_RE.test(verified.usuario_ref) || safeUsuarioRef !== verified.usuario_ref) {
       return deny('Isolamento por usuário violado: contexto incompatível com o ticket.');
     }
-
-    // 7. RBAC efetivo do operador autenticado quando informado na chamada
-    if (operator !== undefined) {
-      if (!operator) {
-        return deny('Operador autenticado ausente na execução controlada.');
-      }
-      const missingPerm = tool.permissoes_operador_minimas.find(
-        (perm) => !operatorHasPermission(operator, perm),
-      );
-      if (missingPerm) {
-        return deny(`Operador autenticado sem permissão necessária (${missingPerm}).`);
-      }
-      if (
-        tool.classe_acao === 'A' &&
-        operator.funcao !== 'administrador_governanca' &&
-        operator.operador_id !== verified.usuario_ref
-      ) {
-        return deny('Operador autenticado incompatível com o usuário vinculado ao ticket.');
-      }
+    if (tool.classe_acao === 'A' && verifiedOperator.operador_id !== verified.usuario_ref) {
+      return deny('Operador autenticado incompatível com o usuário vinculado ao ticket.');
     }
 
-    // 8. Validação estrita do esquema de parâmetros + varredura de segredos C4
+    // 9. Validação estrita do esquema de parâmetros + varredura de segredos C4
     const argsCheck = this.validateParametersAgainstSchema(tool, argumentos);
     if (!argsCheck.ok || !argsCheck.sanitized) {
       return deny(argsCheck.motivo);
     }
 
-    // 9. Política obrigatória Classe B: default deny enquanto não houver autoridade externa verificável
+    // 10. Política obrigatória Classe B: default deny enquanto não houver autoridade externa verificável
     if (tool.classe_acao === 'B') {
       if (
         !verified.aprovado_por_operador_id ||
-        !/^[a-zA-Z0-9._:-]{3,64}$/.test(verified.aprovado_por_operador_id) ||
+        !SAFE_IDENTITY_RE.test(verified.aprovado_por_operador_id) ||
         !verified.aprovado_por_funcao ||
-        !ROLE_PERMISSIONS[verified.aprovado_por_funcao]?.includes('tasks:approve_class_b')
+        !Object.prototype.hasOwnProperty.call(ROLE_PERMISSIONS, verified.aprovado_por_funcao) ||
+        !ROLE_PERMISSIONS[verified.aprovado_por_funcao].includes('tasks:approve_class_b')
       ) {
         return deny(
           'Execução Classe B bloqueada: aprovador inexistente ou sem permissão tasks:approve_class_b.',
@@ -1048,7 +1158,7 @@ export class ControlledToolRegistry {
       );
     }
 
-    // 10. Somente Classe A: simulação estritamente local, sem efeitos externos reais
+    // 11. Somente Classe A: simulação estritamente local, sem efeitos externos reais
     return {
       ok: true,
       ferramenta_id: ferramentaId,
@@ -1062,12 +1172,32 @@ export class ControlledToolRegistry {
           tarefa_id: verified.tarefa_id,
           ticket_id: verified.ticket_id,
           usuario_ref: verified.usuario_ref,
+          operador_id: verifiedOperator.operador_id,
           campos_validados: Object.keys(argsCheck.sanitized),
           aviso:
-            'Simulação local Classe A executada após verificação de ticket interno; nenhum efeito externo real ocorreu.',
+            'Simulação local Classe A executada após verificação de ticket interno e RBAC; nenhum efeito externo real ocorreu.',
         },
       },
-      motivo: 'Simulação local Classe A executada com ticket interno verificado.',
+      motivo: 'Simulação local Classe A executada com ticket interno e operador verificados.',
     };
   }
+}
+
+/**
+ * Cria um par isolado (registry + capacidade exclusiva de emissão de tickets).
+ * O chamador de produção (GxEngine) entrega `ticketIssuer` exclusivamente ao
+ * campo privado `#ticketIssuer` do GxOrchestrator e nunca o expõe publicamente.
+ */
+export function createControlledToolRegistry(): {
+  registry: ControlledToolRegistry;
+  ticketIssuer: InternalTicketIssuer;
+} {
+  let captured: InternalTicketIssuer | null = null;
+  const registry = new ControlledToolRegistry(INTERNAL_ISSUER_HANDSHAKE, (issuer) => {
+    captured = issuer;
+  });
+  if (!captured) {
+    throw new Error('Falha interna ao vincular capacidade exclusiva de emissão de tickets.');
+  }
+  return { registry, ticketIssuer: captured };
 }

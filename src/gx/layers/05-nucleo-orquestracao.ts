@@ -39,7 +39,10 @@ import { IndependentPolicyEngine, redactSecrets } from './03-politica-seguranca.
 import { INSTRUCTIONS_VERSION, assembleMinimalContext } from './04-contexto-minimo.ts';
 import type { ModelProvider } from './07-modelo-qwen.ts';
 import { IsolatedMemoryBoundary } from './08-memoria-conhecimento.ts';
-import { ControlledToolRegistry } from './09-ferramentas.ts';
+import {
+  ControlledToolRegistry,
+  type InternalTicketIssuer,
+} from './09-ferramentas.ts';
 import { SanitizedAuditLog, validateModelOutput } from './10-auditoria-validacao.ts';
 import { operatorHasPermission } from '../security/operator-auth.ts';
 
@@ -152,6 +155,7 @@ export class GxOrchestrator {
   readonly audit: SanitizedAuditLog;
   readonly config: OrchestratorConfig;
 
+  readonly #ticketIssuer: InternalTicketIssuer | null;
   private provider: ModelProvider;
   private activeExecutions = 0;
   private consecutiveFailures = 0;
@@ -167,6 +171,7 @@ export class GxOrchestrator {
     tools: ControlledToolRegistry;
     audit: SanitizedAuditLog;
     provider: ModelProvider;
+    ticketIssuer?: InternalTicketIssuer | null;
     config?: Partial<OrchestratorConfig>;
   }) {
     this.policy = deps.policy;
@@ -174,6 +179,7 @@ export class GxOrchestrator {
     this.tools = deps.tools;
     this.audit = deps.audit;
     this.provider = deps.provider;
+    this.#ticketIssuer = deps.ticketIssuer ?? null;
     this.config = {
       maxConcurrency: deps.config?.maxConcurrency ?? 2,
       maxContextChars: deps.config?.maxContextChars ?? 6000,
@@ -1181,7 +1187,45 @@ export class GxOrchestrator {
           `Acionando ${operation.ferramenta_vinculada} com argumentos validados.`,
         );
 
-        const ticket = this.tools.issueInternalTicket({
+        if (!this.#ticketIssuer || !approvedOperator) {
+          const reason = !this.#ticketIssuer
+            ? 'Capacidade interna de emissão de tickets não vinculada ao orquestrador (fail-closed).'
+            : 'Operador autenticado ausente para execução controlada de ferramenta (fail-closed).';
+          trace.push({
+            camada_num: 9,
+            camada: 'Ferramentas controladas',
+            decisao: 'negar',
+            resumo: reason,
+            duracao_ms: 0,
+          });
+          machine.transition('Falhou', '09-Ferramentas', reason);
+          const response = this.buildFailureResponse({
+            status: 'recusada',
+            taskState: machine.state,
+            code: 'nao_autorizado',
+            message: reason,
+            taskId,
+            correlationId,
+            startedAt,
+            transicoes: machine.history,
+            trilha: trace,
+          });
+          this.storeTaskSnapshot(
+            taskId,
+            correlationId,
+            request,
+            consumer,
+            operation,
+            machine,
+            response,
+            false,
+            true,
+            approvedOperator,
+          );
+          return response;
+        }
+
+        const ticket = this.#ticketIssuer.issue({
           tarefaId: taskId,
           produtoId: consumer.produto_id,
           operacaoId: operation.operacao_id,
@@ -1197,7 +1241,7 @@ export class GxOrchestrator {
           operation,
           ticket,
           argumentos: validatedOut.resultado,
-          operator: approvedOperator ?? undefined,
+          operator: approvedOperator,
           usuarioRef: request.usuario_ref,
         });
         trace.push({
