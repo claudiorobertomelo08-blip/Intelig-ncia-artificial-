@@ -1,6 +1,7 @@
 export type NavSection =
   | 'visao-geral'
   | 'runtime'
+  | 'ferramentas'
   | 'laboratorio'
   | 'auditoria'
   | 'controles'

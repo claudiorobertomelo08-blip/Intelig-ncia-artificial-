@@ -10,6 +10,7 @@ import {
   Menu,
   RefreshCw,
   Shield,
+  Wrench,
   X,
 } from 'lucide-react';
 import type {
@@ -27,6 +28,7 @@ import { LabView } from './components/LabView.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { ReportView } from './components/ReportView.tsx';
 import { RuntimeView } from './components/RuntimeView.tsx';
+import { ToolsView } from './components/ToolsView.tsx';
 import type { NavSection } from './components/types.ts';
 
 interface HealthPayload {
@@ -54,6 +56,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'visao-geral', label: 'Visão geral', icon: Layers },
   { id: 'runtime', label: 'Runtime e qualidade', icon: Cpu },
+  { id: 'ferramentas', label: 'Ferramentas (dry-run)', icon: Wrench },
   { id: 'laboratorio', label: 'Laboratório', icon: FlaskConical },
   { id: 'auditoria', label: 'Auditoria', icon: ClipboardCheck },
   { id: 'controles', label: 'Controles e testes', icon: Shield },
@@ -708,6 +711,18 @@ export default function App() {
               onError={setActionError}
               onRefreshStatus={() => void loadStatus()}
               onAuditChanged={() => void loadAudit()}
+            />
+          )}
+
+          {section === 'ferramentas' && (
+            <ToolsView
+              operator={operator}
+              canSubmit={hasPermission('tasks:submit')}
+              authFetch={authFetch}
+              onAfterRun={() => {
+                void loadStatus();
+                void loadAudit();
+              }}
             />
           )}
 

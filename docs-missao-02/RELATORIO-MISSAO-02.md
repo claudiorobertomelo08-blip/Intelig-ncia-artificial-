@@ -3,7 +3,7 @@
 - **Data:** 25/12/2026
 - **Produto:** GX-IA-EX — Inteligência Própria (Grupo X Soluções Tecnológicas de Impacto)
 - **Versão atual:** `0.2.0-missao-02-runtime-prep` (contrato `gx-v1-foundation`)
-- **Repositório operacional oficial:** `claudiorobertomelo08-blip/Intelig-ncia-artificial-` (`main @ 978d5352778c58313598767d301ffabc480e7796`, intencionalmente público por decisão do fundador)
+- **Repositório operacional oficial:** `claudiorobertomelo08-blip/Intelig-ncia-artificial-` (`main @ c04b97d`, commit completo `c04b97df0cfd0aac4cad5e4f16629db3e198501d` registrando a Missão 02; baseline anterior à Missão 02: `978d5352778c58313598767d301ffabc480e7796`; intencionalmente público por decisão do fundador)
 - **Referência documental oficial:** `claudiorobertomelo08-blip/GX-ia-ex-` (`main @ 4bb4473`) — **20/20 arquivos em `docs/` preservados intactos**.
 - **Limites cumpridos:** zero instalação de infraestrutura externa, zero custo, zero publicação, zero conexão com ARKA EX / Gospel X / produtos reais, zero memória persistente, zero monitoramento contínuo e zero operação de escrita no GitHub.
 
@@ -46,7 +46,7 @@ Consulte [`docs-missao-02/GUIA-INFRAESTRUTURA-PRIVADA-OLLAMA.md`](GUIA-INFRAESTR
 - **Sem execução contra Ollama real nesta máquina:** o runtime real e a bateria `tests/gx-live-ollama.test.ts` (`npm run test:gx:live`) estão **preparados para infraestrutura privada futura**, não homologados em hardware real.
 - **Sem autenticação corporativa de produção:** `GX_ENV="producao"` permanece *fail-closed* até integração de OIDC/JWT/mTLS/IdP real.
 - **Métricas, diagnóstico e qualidade em memória:** reinício do processo zera histórico volátil da sessão.
-- **Pendências exclusivas do fundador:** `P-GX-01`, `P-GX-02`, `P-GX-04`, `P-GX-06`, `P-GX-07` (licença/digest `qwen3:8b`), `P-GX-08` (medições reais em hardware), `P-GX-09` (orçamento), `P-GX-12` (nome da função de segurança) e sincronização manual desta rodada no GitHub.
+- **Pendências exclusivas do fundador:** `P-GX-01`, `P-GX-02`, `P-GX-04`, `P-GX-06`, `P-GX-07` (licença/digest `qwen3:8b`), `P-GX-08` (medições reais em hardware), `P-GX-09` (orçamento) e `P-GX-12` (nome da função de segurança). *(A sincronização manual desta rodada no GitHub já foi concluída e confirmada pelo commit `c04b97df0cfd0aac4cad5e4f16629db3e198501d`.)*
 
 ## 6. Evidências verificadas nesta execução
 

@@ -281,6 +281,7 @@ export interface AuditEvent {
     | 'runtime_degradado'
     | 'autenticacao_operador'
     | 'decisao_administrativa'
+    | 'decisao_ferramenta'
     | 'auditoria_limpa';
   produto_id: string;
   ambiente: string;

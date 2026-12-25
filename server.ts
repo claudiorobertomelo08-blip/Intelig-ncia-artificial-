@@ -20,6 +20,10 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import dotenv from 'dotenv';
 
 import { assertStartupPolicy } from './src/gx/config/env.ts';
+import {
+  SYNTHETIC_CONSUMER_FICHES,
+  SYNTHETIC_OPERATION_CATALOG,
+} from './src/gx/layers/02-identidade-autorizacao.ts';
 import { GxEngine } from './src/gx/runtime.ts';
 import {
   LocalDevSessionAuthProvider,
@@ -946,6 +950,152 @@ app.post(
       },
     });
     res.json(report);
+  },
+);
+
+// Catálogo tipado de ferramentas sintéticas (Missão 03 — somente metadados, sem efeito externo)
+app.get('/api/gx/v1/tools', requirePermission('status:read'), (_req: Request, res: Response) => {
+  res.json({
+    catalogo_versao: 'gx-tools-v1',
+    efeito_externo_real: false,
+    aviso:
+      'Catálogo sintético da Missão 03. Nenhum produto real está conectado e nenhuma execução externa real ocorre.',
+    ferramentas: engine.tools.listTools(),
+  });
+});
+
+// Preparação e simulação dry-run de ferramenta controlada (Missão 03 — zero efeito colateral)
+const DRY_RUN_ALLOWED_KEYS = new Set([
+  'ferramenta_id',
+  'produto_id',
+  'operacao_id',
+  'usuario_ref',
+  'parametros',
+  'finalidade',
+]);
+
+const FORBIDDEN_AUTHORITY_KEYS_API = new Set([
+  'aprovado',
+  'aprovacao_concedida',
+  'aprovacao_humana',
+  'aprovacao_modelo',
+  'autoaprovacao',
+  'autorizado_pelo_modelo',
+  'permissao_concedida',
+  'override_policy',
+  'bypass_policy',
+  'elevate_role',
+  'permissoes',
+]);
+
+app.post(
+  '/api/gx/v1/tools/dry-run',
+  requirePermission('tasks:submit'),
+  (req: Request, res: Response) => {
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ codigo: 'contexto_invalido', mensagem: 'Corpo JSON inválido.' });
+      return;
+    }
+
+    const bodyKeys = Object.keys(req.body);
+    const authorityClaim =
+      bodyKeys.find((k) => FORBIDDEN_AUTHORITY_KEYS_API.has(k.trim().toLowerCase())) ??
+      (isPlainObject(req.body.parametros)
+        ? Object.keys(req.body.parametros).find((k) =>
+            FORBIDDEN_AUTHORITY_KEYS_API.has(k.trim().toLowerCase()),
+          ) ?? null
+        : null);
+
+    if (!authorityClaim) {
+      const unexpected = hasOnlyKeys(req.body, DRY_RUN_ALLOWED_KEYS);
+      if (unexpected.length > 0) {
+        res.status(400).json({
+          codigo: 'contexto_invalido',
+          mensagem: `Campos não permitidos: ${unexpected.slice(0, 5).join(', ')}.`,
+        });
+        return;
+      }
+    }
+
+    const ferramentaId =
+      typeof req.body.ferramenta_id === 'string' ? req.body.ferramenta_id.trim() : '';
+    const produtoId = typeof req.body.produto_id === 'string' ? req.body.produto_id.trim() : '';
+    const operacaoId = typeof req.body.operacao_id === 'string' ? req.body.operacao_id.trim() : '';
+    const usuarioRef = typeof req.body.usuario_ref === 'string' ? req.body.usuario_ref.trim() : '';
+    const finalidade =
+      typeof req.body.finalidade === 'string' ? req.body.finalidade.trim() : undefined;
+
+    if (!ferramentaId || !produtoId || !operacaoId) {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: 'Informe ferramenta_id, produto_id e operacao_id válidos.',
+      });
+      return;
+    }
+
+    if (req.body.finalidade !== undefined && typeof req.body.finalidade !== 'string') {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: 'Campo finalidade deve ser texto.',
+      });
+      return;
+    }
+
+    const consumer = SYNTHETIC_CONSUMER_FICHES.find((c) => c.produto_id === produtoId) ?? null;
+    const operation =
+      SYNTHETIC_OPERATION_CATALOG.find((op) => op.operacao_id === operacaoId) ?? null;
+
+    const report = engine.tools.prepareDryRun({
+      ferramentaId,
+      operator: req.gxOperator,
+      consumer: consumer ?? {
+        produto_id: produtoId,
+        nome: 'nao_autorizado',
+        ambientes_permitidos: [],
+        finalidades_permitidas: [],
+        operacoes_autorizadas: [],
+        versao_contrato_exigida: 'gx-v1-foundation',
+        ativo: false,
+        sintetico: true,
+      },
+      operation: operation ?? {
+        operacao_id: operacaoId,
+        titulo: 'desconhecida',
+        descricao: 'desconhecida',
+        classe_acao: 'C',
+        campos_permitidos: [],
+        classe_dado_maxima: 'C0',
+        sintetica_teste: true,
+      },
+      usuarioRef,
+      finalidade,
+      argumentos: req.body.parametros,
+      tentativaAutoridadeInterna: authorityClaim,
+    });
+
+    // Auditoria sanitizada: nunca grava valores brutos de parametros
+    engine.audit.record({
+      correlation_id: 'tools_dry_run',
+      tarefa_id: `dry_${report.ferramenta_id.slice(0, 24)}`,
+      evento: 'decisao_ferramenta',
+      produto_id: report.produto_id,
+      ambiente: engine.serverConfig.ambiente,
+      operacao_id: report.operacao_id,
+      motivo_codigo: report.decisao,
+      detalhes: {
+        operador_id: req.gxOperator?.operador_id ?? 'desconhecido',
+        funcao: req.gxOperator?.funcao ?? 'desconhecida',
+        ferramenta_id: report.ferramenta_id,
+        classe_acao: report.classe_acao ?? 'desconhecida',
+        decisao: report.decisao,
+        autorizado_para_simulacao: report.autorizado_para_simulacao,
+        execucao_real_ocorreu: false,
+        parametros_validados_count: report.parametros_validados_nomes.length,
+        status_http: report.status_http_sugerido,
+      },
+    });
+
+    res.status(report.status_http_sugerido).json(report);
   },
 );
 
