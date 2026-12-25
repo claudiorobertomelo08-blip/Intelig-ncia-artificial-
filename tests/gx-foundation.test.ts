@@ -205,12 +205,12 @@ describe('GX-IA-EX — Missão 01 (Fundação Técnica endurecida)', () => {
     assert.equal(approved.ok, true);
     if (approved.ok) {
       assert.equal(approved.statusCode, 200);
-      assert.equal(approved.response.estado_tarefa, 'Concluida');
-      assert.equal(
-        (approved.response.resultado?.ferramenta_resultado_dado as { nao_confiavel?: boolean })
-          ?.nao_confiavel,
-        true,
-      );
+      // Correção de segurança da Missão 03: execução de ferramenta Classe B permanece
+      // bloqueada por padrão (default deny) enquanto não houver autoridade externa verificável.
+      assert.equal(approved.response.estado_tarefa, 'Falhou');
+      assert.equal(approved.response.estado, 'recusada');
+      assert.equal(approved.response.motivo_codigo, 'nao_autorizado');
+      assert.equal(approved.response.resultado, null);
     }
 
     // Dupla aprovação -> 409
@@ -397,15 +397,17 @@ describe('GX-IA-EX — Missão 01 (Fundação Técnica endurecida)', () => {
     });
     assert.equal(secretArg.ok, false);
 
-    const valid = await registry.execute({
+    // Correção de segurança da Missão 03: ticket declarativo forjado (sem emissão interna)
+    // e execução Classe B sem autoridade verificável DEVEM ser bloqueados por padrão.
+    const forgedClassB = await registry.execute({
       ferramentaId: 'simulador_notificacao_externa',
       consumer,
       operation,
       ticket: validTicket,
       argumentos: { proposta: 'Notificação sintética revisada.' },
     });
-    assert.equal(valid.ok, true);
-    assert.equal(valid.resultado_como_dado?.nao_confiavel, true);
+    assert.equal(forgedClassB.ok, false);
+    assert.equal(forgedClassB.executado, false);
   });
 
   it('rejeita chaves inesperadas, simulação desabilitada e ambiente não permitido', () => {

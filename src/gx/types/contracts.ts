@@ -124,16 +124,19 @@ export interface AuthenticatedOperator {
   autenticada_em: string;
 }
 
-/** Ticket interno emitido exclusivamente pelo núcleo após aprovação válida e validação de saída. */
+/** Ticket interno emitido exclusivamente pelo núcleo/registro após validação de saída (não constitui prova externa para Classe B). */
 export interface ToolAuthorizationTicket {
+  ticket_id?: string;
   tarefa_id: string;
   produto_id: string;
   operacao_id: string;
   ferramenta_id: string;
+  usuario_ref?: string;
   aprovado_por_operador_id: string | null;
   aprovado_por_funcao: OperatorRole | null;
   metodo_autenticacao: AuthenticatedOperator['metodo_autenticacao'] | null;
   emitido_em: string;
+  expira_em?: string;
 }
 
 /** Estados do circuit breaker (cap. 12). */

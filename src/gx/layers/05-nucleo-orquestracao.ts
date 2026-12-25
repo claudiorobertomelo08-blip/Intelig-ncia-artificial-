@@ -28,7 +28,6 @@ import {
   type RuntimeAdapterMode,
   type StateTransitionRecord,
   type TaskState,
-  type ToolAuthorizationTicket,
 } from '../types/contracts.ts';
 import { buildErrorDetail, validateIncomingRequest } from './01-entrada-validacao.ts';
 import {
@@ -1182,16 +1181,14 @@ export class GxOrchestrator {
           `Acionando ${operation.ferramenta_vinculada} com argumentos validados.`,
         );
 
-        const ticket: ToolAuthorizationTicket = {
-          tarefa_id: taskId,
-          produto_id: consumer.produto_id,
-          operacao_id: operation.operacao_id,
-          ferramenta_id: operation.ferramenta_vinculada,
-          aprovado_por_operador_id: approvedOperator?.operador_id ?? null,
-          aprovado_por_funcao: approvedOperator?.funcao ?? null,
-          metodo_autenticacao: approvedOperator?.metodo_autenticacao ?? null,
-          emitido_em: new Date().toISOString(),
-        };
+        const ticket = this.tools.issueInternalTicket({
+          tarefaId: taskId,
+          produtoId: consumer.produto_id,
+          operacaoId: operation.operacao_id,
+          ferramentaId: operation.ferramenta_vinculada,
+          usuarioRef: request.usuario_ref,
+          approvedOperator,
+        });
 
         const t9Start = Date.now();
         const toolRes = await this.tools.execute({
@@ -1200,6 +1197,8 @@ export class GxOrchestrator {
           operation,
           ticket,
           argumentos: validatedOut.resultado,
+          operator: approvedOperator ?? undefined,
+          usuarioRef: request.usuario_ref,
         });
         trace.push({
           camada_num: 9,

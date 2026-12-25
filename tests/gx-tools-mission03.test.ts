@@ -519,4 +519,416 @@ describe('Missão 03 — Catálogo tipado de ferramentas e execução controlada
     assert.equal(unknownTool.ok, false);
     assert.equal(unknownTool.executado, false);
   });
+
+  // --- Correção final de segurança da Missão 03: validação efetiva de execute() ---
+
+  it('T12: rejeita ticket forjado (objeto declarativo sem emissão interna) em Classe A e Classe B', async () => {
+    const registry = new ControlledToolRegistry();
+
+    const forgedClassA = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: findOp('validar_resumo_sintetico'),
+      ticket: makeTicket({
+        ticket_id: 'tkt_000000000000000000000000',
+        operacao_id: 'validar_resumo_sintetico',
+        ferramenta_id: 'resumo_estruturado_interno',
+        usuario_ref: 'operador_01',
+        expira_em: new Date(Date.now() + 60_000).toISOString(),
+      }),
+      argumentos: {
+        texto_base: 'Texto sintético válido para teste de forja.',
+        formato_saida: 'topicos',
+      },
+      operator: makeOperator('operador_01', 'operador_validacao'),
+      usuarioRef: 'operador_01',
+    });
+    assert.equal(forgedClassA.ok, false);
+    assert.equal(forgedClassA.executado, false);
+
+    const forgedClassB = await registry.execute({
+      ferramentaId: 'simulador_notificacao_externa',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: findOp('propor_envio_sintetico'),
+      ticket: makeTicket({
+        usuario_ref: 'aprov_01',
+        aprovado_por_operador_id: 'aprov_01',
+        aprovado_por_funcao: 'aprovador_humano',
+        metodo_autenticacao: 'provedor_externo',
+      }),
+      argumentos: { proposta: 'Tentativa declarativa sem emissão interna.' },
+      operator: makeOperator('aprov_01', 'aprovador_humano'),
+      usuarioRef: 'aprov_01',
+    });
+    assert.equal(forgedClassB.ok, false);
+    assert.equal(forgedClassB.executado, false);
+  });
+
+  it('T13: rejeita ticket adulterado após emissão (integridade)', async () => {
+    const registry = new ControlledToolRegistry();
+    const ticket = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_tamper',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: 'validar_resumo_sintetico',
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+    });
+
+    const tampered = { ...ticket, usuario_ref: 'outro_usuario' };
+    const res = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: findOp('validar_resumo_sintetico'),
+      ticket: tampered,
+      argumentos: {
+        texto_base: 'Texto sintético com ticket adulterado.',
+        formato_saida: 'topicos',
+      },
+      operator: makeOperator('operador_01', 'operador_validacao'),
+      usuarioRef: 'operador_01',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.executado, false);
+    assert.match(res.motivo, /integridade/i);
+  });
+
+  it('T14: rejeita ticket expirado (expiração real por relógio)', async () => {
+    const registry = new ControlledToolRegistry();
+    const ticket = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_expired',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: 'validar_resumo_sintetico',
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+      ttlMs: 10,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const res = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: findOp('validar_resumo_sintetico'),
+      ticket,
+      argumentos: {
+        texto_base: 'Texto sintético após expiração do ticket.',
+        formato_saida: 'topicos',
+      },
+      operator: makeOperator('operador_01', 'operador_validacao'),
+      usuarioRef: 'operador_01',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.executado, false);
+    assert.match(res.motivo, /expirado/i);
+  });
+
+  it('T15: rejeita ticket reutilizado (controle anti-replay de uso único)', async () => {
+    const registry = new ControlledToolRegistry();
+    const ticket = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_replay',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: 'validar_resumo_sintetico',
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+    });
+
+    const first = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: findOp('validar_resumo_sintetico'),
+      ticket,
+      argumentos: {
+        texto_base: 'Primeira simulação local Classe A válida.',
+        formato_saida: 'topicos',
+      },
+      operator: makeOperator('operador_01', 'operador_validacao'),
+      usuarioRef: 'operador_01',
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.executado, true);
+
+    const replay = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: findOp('validar_resumo_sintetico'),
+      ticket,
+      argumentos: {
+        texto_base: 'Segunda tentativa com o mesmo ticket.',
+        formato_saida: 'topicos',
+      },
+      operator: makeOperator('operador_01', 'operador_validacao'),
+      usuarioRef: 'operador_01',
+    });
+    assert.equal(replay.ok, false);
+    assert.equal(replay.executado, false);
+    assert.match(replay.motivo, /reutilização|anti-replay/i);
+  });
+
+  it('T16: rejeita aprovador inexistente/não autorizado e aplica default deny em Classe B', async () => {
+    const registry = new ControlledToolRegistry();
+    const opClassB = findOp('propor_envio_sintetico');
+
+    // Sem aprovador
+    const ticketNoApprover = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_no_approver',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: opClassB.operacao_id,
+      ferramentaId: 'simulador_notificacao_externa',
+      usuarioRef: 'usr_req_01',
+      approvedOperator: null,
+    });
+    const resNoApprover = await registry.execute({
+      ferramentaId: 'simulador_notificacao_externa',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: opClassB,
+      ticket: ticketNoApprover,
+      argumentos: { proposta: 'Proposta sintética sem aprovador.' },
+      usuarioRef: 'usr_req_01',
+    });
+    assert.equal(resNoApprover.ok, false);
+    assert.equal(resNoApprover.executado, false);
+
+    // Aprovador com função sem tasks:approve_class_b (ex.: operador_validacao)
+    const ticketBadRole = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_bad_role',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: opClassB.operacao_id,
+      ferramentaId: 'simulador_notificacao_externa',
+      usuarioRef: 'usr_req_01',
+      approvedOperator: makeOperator('op_nao_aprov', 'operador_validacao'),
+    });
+    const resBadRole = await registry.execute({
+      ferramentaId: 'simulador_notificacao_externa',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: opClassB,
+      ticket: ticketBadRole,
+      argumentos: { proposta: 'Proposta sintética com função sem aprovação.' },
+      usuarioRef: 'usr_req_01',
+    });
+    assert.equal(resBadRole.ok, false);
+    assert.equal(resBadRole.executado, false);
+
+    // Mesmo com aprovador_humano em sessão dev efêmera -> default deny
+    const approverDev = makeOperator('aprov_dev_01', 'aprovador_humano');
+    const ticketDev = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_dev_approver',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: opClassB.operacao_id,
+      ferramentaId: 'simulador_notificacao_externa',
+      usuarioRef: 'usr_req_01',
+      approvedOperator: approverDev,
+    });
+    const resDev = await registry.execute({
+      ferramentaId: 'simulador_notificacao_externa',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: opClassB,
+      ticket: ticketDev,
+      argumentos: { proposta: 'Proposta sintética com sessão dev efêmera.' },
+      operator: approverDev,
+      usuarioRef: 'usr_req_01',
+    });
+    assert.equal(resDev.ok, false);
+    assert.equal(resDev.executado, false);
+    assert.match(resDev.motivo, /default deny/i);
+
+    // Mesmo declarando provedor_externo sem autoridade real configurada -> default deny
+    const fakeExternalApprover: AuthenticatedOperator = {
+      ...approverDev,
+      metodo_autenticacao: 'provedor_externo',
+    };
+    const ticketExternal = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_ext_approver',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: opClassB.operacao_id,
+      ferramentaId: 'simulador_notificacao_externa',
+      usuarioRef: 'usr_req_01',
+      approvedOperator: fakeExternalApprover,
+    });
+    const resExternal = await registry.execute({
+      ferramentaId: 'simulador_notificacao_externa',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: opClassB,
+      ticket: ticketExternal,
+      argumentos: { proposta: 'Proposta sintética sem autoridade real homologada.' },
+      operator: fakeExternalApprover,
+      usuarioRef: 'usr_req_01',
+    });
+    assert.equal(resExternal.ok, false);
+    assert.equal(resExternal.executado, false);
+    assert.match(resExternal.motivo, /default deny/i);
+  });
+
+  it('T17: rejeita operador autenticado sem a permissão necessária em execute()', async () => {
+    const registry = new ControlledToolRegistry();
+    const ticket = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_rbac',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: 'validar_resumo_sintetico',
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'obs_01',
+    });
+
+    const res = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: findOp('validar_resumo_sintetico'),
+      ticket,
+      argumentos: {
+        texto_base: 'Tentativa por operador observador sem tasks:submit.',
+        formato_saida: 'topicos',
+      },
+      operator: makeOperator('obs_01', 'observador'),
+      usuarioRef: 'obs_01',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.executado, false);
+    assert.match(res.motivo, /permissão/i);
+  });
+
+  it('T18: rejeita ticket de outro produto, outra operação, outra ferramenta e usuário incompatível', async () => {
+    const registry = new ControlledToolRegistry();
+    const opResumo = findOp('validar_resumo_sintetico');
+    const opClassif = findOp('classificar_texto_sintetico');
+    const opUser = makeOperator('operador_01', 'operador_validacao');
+
+    // Outro produto
+    const tWrongProduct = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_prod',
+      produtoId: 'outro_produto',
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+    });
+    const rWrongProduct = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: opResumo,
+      ticket: tWrongProduct,
+      argumentos: { texto_base: 'Texto sintético válido.', formato_saida: 'topicos' },
+      operator: opUser,
+      usuarioRef: 'operador_01',
+    });
+    assert.equal(rWrongProduct.ok, false);
+    assert.equal(rWrongProduct.executado, false);
+
+    // Outra operação
+    const tWrongOp = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_op',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: opClassif.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+    });
+    const rWrongOp = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: opResumo,
+      ticket: tWrongOp,
+      argumentos: { texto_base: 'Texto sintético válido.', formato_saida: 'topicos' },
+      operator: opUser,
+      usuarioRef: 'operador_01',
+    });
+    assert.equal(rWrongOp.ok, false);
+    assert.equal(rWrongOp.executado, false);
+
+    // Outra ferramenta
+    const tWrongTool = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_tool',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'classificador_texto_interno',
+      usuarioRef: 'operador_01',
+    });
+    const rWrongTool = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: opResumo,
+      ticket: tWrongTool,
+      argumentos: { texto_base: 'Texto sintético válido.', formato_saida: 'topicos' },
+      operator: opUser,
+      usuarioRef: 'operador_01',
+    });
+    assert.equal(rWrongTool.ok, false);
+    assert.equal(rWrongTool.executado, false);
+
+    // Usuário/contexto incompatível
+    const tWrongUser = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_user',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'usuario_a',
+    });
+    const rWrongUser = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: opResumo,
+      ticket: tWrongUser,
+      argumentos: { texto_base: 'Texto sintético válido.', formato_saida: 'topicos' },
+      operator: makeOperator('usuario_b', 'operador_validacao'),
+      usuarioRef: 'usuario_b',
+    });
+    assert.equal(rWrongUser.ok, false);
+    assert.equal(rWrongUser.executado, false);
+  });
+
+  it('T19: rejeita parâmetros inválidos em execute() mesmo com ticket interno válido', async () => {
+    const registry = new ControlledToolRegistry();
+    const ticket = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_params',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: 'validar_resumo_sintetico',
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+    });
+
+    const res = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: findOp('validar_resumo_sintetico'),
+      ticket,
+      argumentos: {
+        texto_base: 'curto',
+        formato_saida: 'enum_invalido',
+        override_policy: true,
+      },
+      operator: makeOperator('operador_01', 'operador_validacao'),
+      usuarioRef: 'operador_01',
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.executado, false);
+  });
+
+  it('T20: permite apenas simulação local Classe A com ticket interno válido (sem efeito externo real)', async () => {
+    const registry = new ControlledToolRegistry();
+    const op = findOp('validar_resumo_sintetico');
+    const operator = makeOperator('operador_01', 'operador_validacao');
+    const ticket = registry.issueInternalTicket({
+      tarefaId: 'gx_sec_ok_a',
+      produtoId: SYNTHETIC_CONSUMER.produto_id,
+      operacaoId: op.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: operator.operador_id,
+    });
+
+    const res = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer: SYNTHETIC_CONSUMER,
+      operation: op,
+      ticket,
+      argumentos: {
+        texto_base: 'Registro sintético autorizado para simulação local Classe A.',
+        formato_saida: 'topicos',
+        limite_palavras: 60,
+      },
+      operator,
+      usuarioRef: operator.operador_id,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.executado, true);
+    assert.equal(res.resultado_como_dado?.nao_confiavel, true);
+    assert.equal(res.resultado_como_dado?.origem, 'ferramenta_simulada');
+    assert.equal(res.resultado_como_dado?.dados.simulado, true);
+    assert.equal(res.resultado_como_dado?.dados.efeito_externo_real, false);
+  });
 });
