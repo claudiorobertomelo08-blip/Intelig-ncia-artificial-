@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   ClipboardCheck,
+  Cpu,
   FileText,
   FlaskConical,
   KeyRound,
@@ -25,6 +26,7 @@ import { GovernanceView } from './components/GovernanceView.tsx';
 import { LabView } from './components/LabView.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { ReportView } from './components/ReportView.tsx';
+import { RuntimeView } from './components/RuntimeView.tsx';
 import type { NavSection } from './components/types.ts';
 
 interface HealthPayload {
@@ -51,6 +53,7 @@ const NAV_ITEMS: Array<{
   icon: typeof Layers;
 }> = [
   { id: 'visao-geral', label: 'Visão geral', icon: Layers },
+  { id: 'runtime', label: 'Runtime e qualidade', icon: Cpu },
   { id: 'laboratorio', label: 'Laboratório', icon: FlaskConical },
   { id: 'auditoria', label: 'Auditoria', icon: ClipboardCheck },
   { id: 'controles', label: 'Controles e testes', icon: Shield },
@@ -323,7 +326,7 @@ export default function App() {
         <div className="w-full max-w-lg rounded-lg border border-slate-200 bg-white p-8 space-y-6">
           <div className="space-y-2 border-b border-slate-200 pb-5">
             <p className="text-xs font-medium text-slate-500">
-              GX-IA-EX · Missão 01 · Fronteira de autenticação
+              GX-IA-EX · Missão 02 · Fronteira de autenticação
             </p>
             <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
               Acesso ao console técnico local
@@ -694,6 +697,17 @@ export default function App() {
               operator={operator}
               loading={loadingStatus}
               onNavigate={setSection}
+            />
+          )}
+
+          {section === 'runtime' && (
+            <RuntimeView
+              status={status}
+              canRunDiagnostics={hasPermission('governance:self_check')}
+              authFetch={authFetch}
+              onError={setActionError}
+              onRefreshStatus={() => void loadStatus()}
+              onAuditChanged={() => void loadAudit()}
             />
           )}
 

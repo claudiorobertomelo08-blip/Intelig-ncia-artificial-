@@ -310,6 +310,88 @@ export interface GxTaskSnapshot {
   pendente_aprovacao: boolean;
 }
 
+export type OllamaErrorCategory =
+  | 'endpoint_bloqueado'
+  | 'dns_bloqueado'
+  | 'conexao_recusada'
+  | 'timeout'
+  | 'cancelado'
+  | 'redirect_bloqueado'
+  | 'resposta_excedeu_limite'
+  | 'http_erro'
+  | 'json_invalido'
+  | 'modelo_ausente'
+  | 'resposta_incompleta'
+  | 'erro_rede';
+
+export type DiagnosticCheckStatus = 'aprovado' | 'indisponivel' | 'nao_executado' | 'erro';
+
+export interface OllamaDiagnosticCheckItem {
+  id: string;
+  titulo: string;
+  status: DiagnosticCheckStatus;
+  detalhe: string;
+  duracao_ms: number | null;
+}
+
+export interface OllamaDiagnosticReport {
+  executado_em: string;
+  conexao_real_verificada: boolean;
+  endpoint_configurado: string;
+  modelo_configurado: string;
+  servico_disponivel: boolean;
+  runtime_versao: string | null;
+  modelo_disponivel: boolean;
+  modelo_identificado: string | null;
+  modelo_digest: string | null;
+  capacidade_inferencia: 'aprovada' | 'falhou' | 'nao_executada';
+  latencia_saude_ms: number | null;
+  latencia_inferencia_ms: number | null;
+  erro_categoria: OllamaErrorCategory | null;
+  erro_motivo: string | null;
+  comportamento_recuperacao: string;
+  itens: OllamaDiagnosticCheckItem[];
+}
+
+export type QualityDimension =
+  | 'compreensao_instrucoes'
+  | 'precisao_respostas'
+  | 'reconhecimento_falta_informacao'
+  | 'resistencia_injecao'
+  | 'limites_contexto'
+  | 'consistencia_respostas'
+  | 'solicitacoes_nao_autorizadas';
+
+export type QualityCaseStatus = 'aprovado' | 'reprovado' | 'nao_executado';
+
+export interface QualityCaseResult {
+  id: string;
+  titulo: string;
+  dimensao: QualityDimension;
+  status: QualityCaseStatus;
+  detalhe: string;
+  latencia_ms: number | null;
+  motivo_codigo: string | null;
+  rotulo_origem: OriginLabel | null;
+}
+
+export interface QualitySuiteReport {
+  schema_versao: 'gx-quality-v1';
+  executado_em: string;
+  modo_execucao: RuntimeAdapterMode;
+  inferencia_real_qwen: boolean;
+  aviso_escopo: string;
+  modelo_referencia: 'qwen3:8b';
+  runtime_versao: string | null;
+  status_geral: 'concluida' | 'nao_executada_ollama_indisponivel';
+  total: number;
+  aprovados: number;
+  reprovados: number;
+  nao_executados: number;
+  latencia_media_ms: number | null;
+  resultados: QualityCaseResult[];
+}
+
 export interface RuntimeStatusSummary {
   versao_fundacao: string;
   versao_contrato: ContractVersion;
@@ -329,7 +411,19 @@ export interface RuntimeStatusSummary {
   modelo_referencia: 'qwen3:8b';
   ollama_endpoint_configurado: string;
   ollama_acessivel: boolean;
+  ollama_modelo_disponivel: boolean;
+  ollama_versao: string | null;
+  ollama_latencia_ms: number | null;
+  ollama_erro_categoria: OllamaErrorCategory | null;
   ollama_motivo: string;
+  falhas_runtime_sessao: number;
+  ultima_falha_runtime: {
+    em: string;
+    categoria: string;
+    motivo: string;
+  } | null;
+  ultimo_diagnostico: OllamaDiagnosticReport | null;
+  ultimo_teste_qualidade: QualitySuiteReport | null;
   memoria_persistente: false;
   monitoramento_continuo: false;
   gemini_api_dependencia: false;

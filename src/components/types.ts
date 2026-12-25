@@ -1,4 +1,10 @@
-export type NavSection = 'visao-geral' | 'laboratorio' | 'auditoria' | 'controles' | 'relatorio';
+export type NavSection =
+  | 'visao-geral'
+  | 'runtime'
+  | 'laboratorio'
+  | 'auditoria'
+  | 'controles'
+  | 'relatorio';
 
 export interface SyntheticScenario {
   id: string;

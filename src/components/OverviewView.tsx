@@ -49,15 +49,15 @@ const ARCHITECTURE_LAYERS = [
     numero: '06',
     nome: 'Adaptador do runtime Ollama',
     arquivo: '06-adaptador-ollama.ts',
-    papel: 'Bloqueio de redirecionamentos 3xx, anti-DNS rebinding, IPv4/IPv6 e limite de resposta.',
-    estado: 'Aguardando runtime',
+    papel: 'SSRF, DNS rebinding, 3xx, deadline/abort, versão, erro tipado e diagnóstico real.',
+    estado: 'Preparado (Missão 02)',
   },
   {
     numero: '07',
     nome: 'Modelo Qwen 3:8B',
     arquivo: '07-modelo-qwen.ts',
-    papel: 'Interface substituível para qwen3:8b, com provedor simulado local para Missão 01.',
-    estado: 'Simulado local',
+    papel: 'Extração JSON segura (<think>/truncamento), bloqueio de autoridade e fallback simulado.',
+    estado: 'Preparado (Missão 02)',
   },
   {
     numero: '08',
@@ -88,14 +88,14 @@ export function OverviewView({ status, operator, loading, onNavigate }: Overview
       <section className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between border-b border-slate-200 pb-8">
         <div className="max-w-2xl space-y-3">
           <p className="text-xs font-medium text-slate-500">
-            Grupo X Soluções Tecnológicas de Impacto · Missão 01 · Fundação Técnica endurecida
+            Grupo X Soluções Tecnológicas de Impacto · Missão 02 · Runtime próprio Ollama + Qwen 3:8B
           </p>
           <h1 className="text-3xl font-semibold tracking-tight text-slate-900 text-balance">
             Base modular da inteligência própria GX-IA-EX
           </h1>
           <p className="text-sm leading-6 text-slate-600">
-            Incremento técnico executável com separação em dez camadas, autenticação e RBAC
-            centralizados na API, política independente do modelo, bloqueio SSRF/DNS rebinding e
+            Arquitetura em dez camadas preparada tecnicamente para executar Ollama + qwen3:8b em
+            infraestrutura privada, com diagnóstico real sob demanda, bateria sintética PT-BR e
             ausência total de dependência de IA comercial externa em tempo de execução.
           </p>
         </div>
@@ -103,18 +103,18 @@ export function OverviewView({ status, operator, loading, onNavigate }: Overview
         <div className="flex flex-wrap items-center gap-3 shrink-0">
           <button
             type="button"
-            onClick={() => onNavigate('laboratorio')}
+            onClick={() => onNavigate('runtime')}
             className="inline-flex items-center gap-2 rounded-md bg-[#1E3A8A] px-4 py-2 text-sm font-medium text-white hover:bg-[#172D6B] transition-colors whitespace-nowrap shrink-0"
           >
-            Abrir laboratório sintético
+            Runtime e diagnóstico
             <ArrowRight className="h-4 w-4" aria-hidden="true" />
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('controles')}
+            onClick={() => onNavigate('laboratorio')}
             className="inline-flex items-center rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
           >
-            Controles e testes
+            Laboratório sintético
           </button>
         </div>
       </section>
@@ -132,7 +132,7 @@ export function OverviewView({ status, operator, loading, onNavigate }: Overview
             </p>
             <p className="text-xs text-slate-500 font-mono">
               {status?.ambiente_servidor ?? 'desenvolvimento'} ·{' '}
-              {status?.versao_fundacao ?? '0.1.1-missao-01-hardened'}
+              {status?.versao_fundacao ?? '0.2.0-missao-02-runtime-prep'}
             </p>
           </div>
 

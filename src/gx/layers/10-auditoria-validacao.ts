@@ -37,6 +37,28 @@ export function validateModelOutput(rawPayload: Record<string, unknown> | undefi
     };
   }
 
+  if (typeof rawPayload._authority_claim_blocked === 'string') {
+    return {
+      ok: false,
+      sem_fundamento: false,
+      resultado: null,
+      incertezas: [],
+      codigo_erro: 'saida_invalida',
+      motivo: `Saída bloqueada: modelo tentou emitir campo de autoridade/aprovação proibido (${rawPayload._authority_claim_blocked}).`,
+    };
+  }
+
+  if (rawPayload._truncated === true) {
+    return {
+      ok: false,
+      sem_fundamento: false,
+      resultado: null,
+      incertezas: [],
+      codigo_erro: 'saida_invalida',
+      motivo: 'Saída descartada: resposta do modelo foi truncada antes da conclusão.',
+    };
+  }
+
   if (rawPayload._raw_invalid_json === true) {
     return {
       ok: false,

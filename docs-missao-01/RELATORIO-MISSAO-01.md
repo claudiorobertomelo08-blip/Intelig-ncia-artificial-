@@ -3,10 +3,11 @@
 - **Data:** 25/12/2026
 - **Produto:** GX-IA-EX — Inteligência Própria
 - **Organização:** Grupo X Soluções Tecnológicas de Impacto
-- **Versão da fundação:** `0.1.2-missao-01-hardened` (contrato `gx-v1-foundation`)
+- **Versão da fundação (Missão 01 encerrada):** `0.1.2-missao-01-hardened` (contrato `gx-v1-foundation`)
 - **Documentação oficial de referência (preservada intacta):** `https://github.com/claudiorobertomelo08-blip/GX-ia-ex-` (`main @ 4bb4473`)
-- **Repositório operacional oficial:** `https://github.com/claudiorobertomelo08-blip/Intelig-ncia-artificial-` (`main`)
-- **Baseline verificada antes desta rodada:** `dc6555745c7fae4f474e44f4e806af754170dd39` (**56/56** arquivos locais com correspondência exata de blob SHA-1 remoto antes das edições desta continuidade)
+- **Repositório operacional oficial:** `https://github.com/claudiorobertomelo08-blip/Intelig-ncia-artificial-` (`main @ 978d5352778c58313598767d301ffabc480e7796`, 57/57 SHA-1 coincidentes antes da Missão 02)
+- **Branch `missao-01-fundacao-tecnica`:** **inexistente** (`404` tanto em `Intelig-ncia-artificial-` quanto em `GX-ia-ex-`); todo o histórico está consolidado na `main`.
+- **Harmonização de contagem de testes (17 vs 13):** no commit inicial `b43c099` (`tests/gx-foundation.test.ts`, 296 linhas) havia **17** blocos `it(...)`. A partir do endurecimento `dc65557` (706 linhas) e `978d535` (878 linhas), os cenários foram ampliados e consolidados em **13** blocos `it(...)` mais abrangentes (além das 14 verificações `self-check` em `src/gx/runtime.ts`).
 - **Visibilidade do repositório:** **intencionalmente público** nesta fase por decisão expressa do fundador (não é pendência; proibido incluir senhas, tokens, credenciais ou dados pessoais reais).
 - **Escopo autorizado:** Missão 01 — Fundação Técnica e endurecimento de segurança/documentação. **Sem publicação em produção**, sem gasto, sem dados reais, sem conexão com produtos reais (incluindo ARKA EX) e sem operações de escrita no GitHub.
 

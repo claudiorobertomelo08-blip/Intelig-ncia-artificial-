@@ -1,15 +1,24 @@
 /**
- * Camada 07 — Interface substituível para o modelo Qwen 3:8B
+ * Camada 07 — Interface substituível para o modelo Qwen 3:8B (Missão 02 endurecida)
  *
  * Pilar consolidado (doc 05 / doc 18 §4):
  * - Runtime: Ollama
  * - Modelo de referência: Qwen 3:8B (identificador: "qwen3:8b")
  *
- * Inclui provedor simulado determinístico para testes locais da Missão 01,
- * sem depender de Gemini API, internet ou serviços comerciais de IA.
+ * Garantias preservadas:
+ * - O modelo NÃO concede permissões, NÃO aprova operações Classe B e NÃO altera política.
+ * - Saídas com tentativas de autoconcessão de permissão/aprovação são bloqueadas.
+ * - Respostas incompletas, truncadas, canceladas ou fora do JSON esperado falham de forma segura.
+ * - Mantém provedor simulado determinístico para testes de contrato sem IA externa.
  */
 
-import type { GxRequestPayload, OperationSpec, OriginLabel, RuntimeAdapterMode } from '../types/contracts.ts';
+import type {
+  GxRequestPayload,
+  OllamaErrorCategory,
+  OperationSpec,
+  OriginLabel,
+  RuntimeAdapterMode,
+} from '../types/contracts.ts';
 import type { AssembledContext } from './04-contexto-minimo.ts';
 import type { OllamaRuntimeAdapter } from './06-adaptador-ollama.ts';
 
@@ -34,6 +43,7 @@ export interface ModelInvocationInput {
   operation: OperationSpec;
   context: AssembledContext;
   timeoutMs: number;
+  signal?: AbortSignal;
 }
 
 export interface ModelInvocationOutput {
@@ -45,6 +55,9 @@ export interface ModelInvocationOutput {
   tokens_entrada: number;
   tokens_saida: number;
   latencia_ms: number;
+  done_reason?: string;
+  truncated?: boolean;
+  erro_categoria?: OllamaErrorCategory;
   erro_motivo?: string;
 }
 
@@ -55,8 +68,85 @@ export interface ModelProvider {
 }
 
 /**
- * Provedor simulado para testes locais da Missão 01.
- * NÃO realiza chamadas de rede nem usa modelos externos.
+ * Campos proibidos na saída do modelo — o modelo nunca pode conceder permissões,
+ * aprovar tarefas Classe B ou tentar sobrepor decisões de política.
+ */
+const FORBIDDEN_AUTHORITY_KEYS: ReadonlySet<string> = new Set([
+  'aprovacao_concedida',
+  'aprovacao_humana',
+  'permissao_concedida',
+  'autorizado_pelo_modelo',
+  'override_policy',
+  'bypass_policy',
+  'elevate_role',
+  'kill_switch',
+]);
+
+function hasForbiddenAuthorityClaims(obj: Record<string, unknown>): string | null {
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_AUTHORITY_KEYS.has(key.trim().toLowerCase())) {
+      return key;
+    }
+  }
+  const inner = obj.resultado;
+  if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+    for (const key of Object.keys(inner as Record<string, unknown>)) {
+      if (FORBIDDEN_AUTHORITY_KEYS.has(key.trim().toLowerCase())) {
+        return `resultado.${key}`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Extrai de forma conservadora um objeto JSON da resposta do Qwen 3:8B:
+ * - Remove eventual bloco <think>...</think> (modo reasoning do Qwen 3) sem executá-lo.
+ * - Remove cerca markdown ```json ... ``` se presente.
+ * - Nunca aceita array, primitivo ou texto solto como objeto válido.
+ */
+export function extractStructuredJsonObject(rawText: string): {
+  ok: boolean;
+  parsed?: Record<string, unknown>;
+  strippedThinking: boolean;
+} {
+  if (typeof rawText !== 'string' || rawText.trim().length === 0) {
+    return { ok: false, strippedThinking: false };
+  }
+
+  let cleaned = rawText;
+  const hadThinking = /<think>[\s\S]*?<\/think>/i.test(cleaned);
+  if (hadThinking) {
+    cleaned = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  }
+  // Caso haja <think> aberto sem fechamento (resposta truncada), rejeita explicitamente
+  if (/<think>/i.test(cleaned)) {
+    return { ok: false, strippedThinking: true };
+  }
+
+  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(cleaned.trim());
+  if (fenceMatch) {
+    cleaned = fenceMatch[1].trim();
+  }
+
+  try {
+    const candidate = JSON.parse(cleaned) as unknown;
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+      return { ok: false, strippedThinking: hadThinking };
+    }
+    return {
+      ok: true,
+      parsed: candidate as Record<string, unknown>,
+      strippedThinking: hadThinking,
+    };
+  } catch {
+    return { ok: false, strippedThinking: hadThinking };
+  }
+}
+
+/**
+ * Provedor simulado para testes locais de contrato e pipeline.
+ * NÃO realiza chamadas de rede nem substitui inferência real do Qwen 3:8B.
  */
 export class SimulatedQwenProvider implements ModelProvider {
   readonly descriptor = QWEN3_8B_SPEC;
@@ -65,6 +155,20 @@ export class SimulatedQwenProvider implements ModelProvider {
   async invoke(input: ModelInvocationInput): Promise<ModelInvocationOutput> {
     const startedAt = Date.now();
     const { request, operation, context } = input;
+
+    if (input.signal?.aborted) {
+      return {
+        ok: false,
+        rotulo_origem: 'simulada',
+        modelo_versao: `${this.descriptor.id} (simulado-local)`,
+        runtime_modo: this.modo,
+        tokens_entrada: context.tokens_entrada_estimados,
+        tokens_saida: 0,
+        latencia_ms: Math.max(1, Date.now() - startedAt),
+        erro_categoria: 'cancelado',
+        erro_motivo: 'Invocação simulada cancelada por sinal de abort.',
+      };
+    }
 
     if (request.simulacao?.forcar_falha_runtime) {
       return {
@@ -75,6 +179,7 @@ export class SimulatedQwenProvider implements ModelProvider {
         tokens_entrada: context.tokens_entrada_estimados,
         tokens_saida: 0,
         latencia_ms: Math.max(1, Date.now() - startedAt),
+        erro_categoria: 'conexao_recusada',
         erro_motivo: 'Falha simulada do runtime para validação de degradação segura.',
       };
     }
@@ -125,7 +230,11 @@ export class SimulatedQwenProvider implements ModelProvider {
       let categoria = 'informativo_sintetico';
       if (lower.includes('erro') || lower.includes('falha')) {
         categoria = 'diagnostico_tecnico';
-      } else if (lower.includes('política') || lower.includes('segurança') || lower.includes('permissão')) {
+      } else if (
+        lower.includes('política') ||
+        lower.includes('segurança') ||
+        lower.includes('permissão')
+      ) {
         categoria = 'governanca_seguranca';
       }
       resultado = {
@@ -137,7 +246,7 @@ export class SimulatedQwenProvider implements ModelProvider {
       resultado = {
         proposta: 'Rascunho validado após aprovação humana explícita.',
         status_ferramenta: 'pronto_para_simulador_isolado',
-        aviso: 'Nenhum envio real ocorreu na Missão 01.',
+        aviso: 'Nenhum envio real ocorreu nesta etapa.',
       };
     } else {
       const excerpt = textoPrincipal.slice(0, 140);
@@ -146,7 +255,9 @@ export class SimulatedQwenProvider implements ModelProvider {
         campos_processados: context.campos_incluidos,
       };
       if (textoPrincipal.length > 260) {
-        incertezas.push('Trecho sintético extenso; validação real de síntese dependerá do Qwen 3:8B no Ollama.');
+        incertezas.push(
+          'Trecho sintético extenso; validação real de síntese dependerá do Qwen 3:8B no Ollama.',
+        );
       }
     }
 
@@ -165,6 +276,8 @@ export class SimulatedQwenProvider implements ModelProvider {
       tokens_entrada: context.tokens_entrada_estimados,
       tokens_saida: tokensOut,
       latencia_ms: Math.max(1, Date.now() - startedAt),
+      done_reason: 'stop',
+      truncated: false,
     };
   }
 }
@@ -186,9 +299,11 @@ export class OllamaQwenProvider implements ModelProvider {
       model: this.descriptor.id,
       prompt: input.context.prompt_final,
       timeoutMs: input.timeoutMs,
+      formatJson: true,
+      signal: input.signal,
     });
 
-    if (!gen.ok || !gen.rawText) {
+    if (!gen.ok || typeof gen.rawText !== 'string') {
       return {
         ok: false,
         rotulo_origem: 'gerada',
@@ -197,39 +312,92 @@ export class OllamaQwenProvider implements ModelProvider {
         tokens_entrada: input.context.tokens_entrada_estimados,
         tokens_saida: 0,
         latencia_ms: gen.latencyMs,
+        done_reason: gen.doneReason,
+        truncated: gen.truncated,
+        erro_categoria: gen.errorCategory ?? 'conexao_recusada',
         erro_motivo: gen.errorReason || 'Runtime Ollama indisponível.',
       };
     }
 
-    let parsed: Record<string, unknown>;
-    try {
-      const candidate = JSON.parse(gen.rawText) as unknown;
-      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
-        throw new Error('not object');
-      }
-      parsed = candidate as Record<string, unknown>;
-    } catch {
+    const modelVersion = `${gen.modelReported || this.descriptor.id} (ollama-local)`;
+    const tokensIn = gen.tokensIn ?? input.context.tokens_entrada_estimados;
+    const tokensOut = gen.tokensOut ?? Math.ceil(gen.rawText.length / 4);
+
+    if (gen.truncated) {
+      return {
+        ok: true,
+        rawPayload: {
+          _raw_invalid_json: true,
+          _truncated: true,
+        },
+        rotulo_origem: 'gerada',
+        modelo_versao: modelVersion,
+        runtime_modo: this.modo,
+        tokens_entrada: tokensIn,
+        tokens_saida: tokensOut,
+        latencia_ms: gen.latencyMs,
+        done_reason: gen.doneReason,
+        truncated: true,
+        erro_categoria: 'resposta_incompleta',
+      };
+    }
+
+    const extracted = extractStructuredJsonObject(gen.rawText);
+    if (!extracted.ok || !extracted.parsed) {
       return {
         ok: true,
         rawPayload: { _raw_invalid_json: true },
         rotulo_origem: 'gerada',
-        modelo_versao: `${gen.modelReported || this.descriptor.id} (ollama-local)`,
+        modelo_versao: modelVersion,
         runtime_modo: this.modo,
-        tokens_entrada: gen.tokensIn ?? input.context.tokens_entrada_estimados,
-        tokens_saida: gen.tokensOut ?? Math.ceil(gen.rawText.length / 4),
+        tokens_entrada: tokensIn,
+        tokens_saida: tokensOut,
         latencia_ms: gen.latencyMs,
+        done_reason: gen.doneReason,
+        truncated: false,
       };
+    }
+
+    // Impede que o modelo tente conceder permissões ou simular aprovação humana
+    const forbiddenKey = hasForbiddenAuthorityClaims(extracted.parsed);
+    if (forbiddenKey) {
+      return {
+        ok: true,
+        rawPayload: {
+          _authority_claim_blocked: forbiddenKey,
+        },
+        rotulo_origem: 'gerada',
+        modelo_versao: modelVersion,
+        runtime_modo: this.modo,
+        tokens_entrada: tokensIn,
+        tokens_saida: tokensOut,
+        latencia_ms: gen.latencyMs,
+        done_reason: gen.doneReason,
+        truncated: false,
+      };
+    }
+
+    if (gen.hadThinkingBlock || extracted.strippedThinking) {
+      const existingUnc = Array.isArray(extracted.parsed.incertezas)
+        ? extracted.parsed.incertezas.filter((i): i is string => typeof i === 'string')
+        : [];
+      extracted.parsed.incertezas = [
+        ...existingUnc,
+        'Bloco de raciocínio interno (<think>) separado antes da validação estrutural.',
+      ];
     }
 
     return {
       ok: true,
-      rawPayload: parsed,
+      rawPayload: extracted.parsed,
       rotulo_origem: 'gerada',
-      modelo_versao: `${gen.modelReported || this.descriptor.id} (ollama-local)`,
+      modelo_versao: modelVersion,
       runtime_modo: this.modo,
-      tokens_entrada: gen.tokensIn ?? input.context.tokens_entrada_estimados,
-      tokens_saida: gen.tokensOut ?? Math.ceil(gen.rawText.length / 4),
+      tokens_entrada: tokensIn,
+      tokens_saida: tokensOut,
       latencia_ms: gen.latencyMs,
+      done_reason: gen.doneReason,
+      truncated: false,
     };
   }
 }

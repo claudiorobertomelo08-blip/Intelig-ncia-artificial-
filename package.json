@@ -8,7 +8,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "start": "node server.ts",
-    "test:gx": "tsx --test tests/gx-foundation.test.ts",
+    "test:gx": "tsx --test tests/gx-foundation.test.ts tests/gx-runtime-mission02.test.ts",
+    "test:gx:live": "tsx --test tests/gx-live-ollama.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

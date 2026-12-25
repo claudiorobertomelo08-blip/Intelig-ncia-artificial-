@@ -157,6 +157,8 @@ export class GxOrchestrator {
   private activeExecutions = 0;
   private consecutiveFailures = 0;
   private circuitOpenedUntil: number | null = null;
+  private totalRuntimeFailures = 0;
+  private lastRuntimeFailure: { em: string; categoria: string; motivo: string } | null = null;
   private readonly idempotencyCache = new Map<string, IdempotencyRecord>();
   private readonly tasks = new Map<string, PendingTaskRecord>();
 
@@ -250,8 +252,24 @@ export class GxOrchestrator {
     return count;
   }
 
-  private recordRuntimeFailure(): void {
+  getRuntimeFailureMetrics(): {
+    falhas_runtime_sessao: number;
+    ultima_falha_runtime: { em: string; categoria: string; motivo: string } | null;
+  } {
+    return {
+      falhas_runtime_sessao: this.totalRuntimeFailures,
+      ultima_falha_runtime: this.lastRuntimeFailure ? { ...this.lastRuntimeFailure } : null,
+    };
+  }
+
+  private recordRuntimeFailure(categoria = 'erro_runtime', motivo = 'Falha no runtime.'): void {
     this.consecutiveFailures += 1;
+    this.totalRuntimeFailures += 1;
+    this.lastRuntimeFailure = {
+      em: new Date().toISOString(),
+      categoria,
+      motivo: redactSecrets(motivo.slice(0, 180)),
+    };
     if (this.consecutiveFailures >= this.config.circuitBreakerFailureThreshold) {
       this.circuitOpenedUntil = Date.now() + this.config.circuitBreakerCooldownMs;
     }
@@ -966,12 +984,42 @@ export class GxOrchestrator {
           : this.config.asyncTimeoutMs);
 
       const t6Start = Date.now();
-      const modelOut = await this.provider.invoke({
-        request,
-        operation,
-        context,
-        timeoutMs,
-      });
+      const abortController = new AbortController();
+      const cancelTimer = setTimeout(() => {
+        abortController.abort();
+      }, timeoutMs);
+      cancelTimer.unref();
+
+      let modelOut: Awaited<ReturnType<ModelProvider['invoke']>>;
+      try {
+        modelOut = await this.provider.invoke({
+          request,
+          operation,
+          context,
+          timeoutMs,
+          signal: abortController.signal,
+        });
+      } catch (err) {
+        const isTimeout = abortController.signal.aborted;
+        modelOut = {
+          ok: false,
+          rotulo_origem: this.provider.modo === 'simulated' ? 'simulada' : 'gerada',
+          modelo_versao: `${this.provider.descriptor.id} (${this.provider.modo})`,
+          runtime_modo: this.provider.modo,
+          tokens_entrada: context.tokens_entrada_estimados,
+          tokens_saida: 0,
+          latencia_ms: Math.max(1, Date.now() - t6Start),
+          erro_categoria: isTimeout ? 'timeout' : 'erro_rede',
+          erro_motivo: isTimeout
+            ? `Tempo limite (${timeoutMs}ms) atingido no runtime.`
+            : err instanceof Error
+              ? redactSecrets(`Exceção isolada no adaptador/modelo: ${err.message.slice(0, 120)}`)
+              : 'Exceção inesperada isolada no runtime.',
+        };
+      } finally {
+        clearTimeout(cancelTimer);
+      }
+
       trace.push({
         camada_num: 6,
         camada: this.provider.modo === 'ollama' ? 'Adaptador Ollama' : 'Adaptador (simulado)',
@@ -996,17 +1044,42 @@ export class GxOrchestrator {
         detalhes: {
           runtime_modo: modelOut.runtime_modo,
           sucesso: modelOut.ok,
+          erro_categoria: modelOut.erro_categoria ?? null,
         },
       });
 
       if (!modelOut.ok) {
-        this.recordRuntimeFailure();
-        machine.transition('Falhou', '06-Runtime', modelOut.erro_motivo || 'Runtime indisponível.');
+        const errorCategory = modelOut.erro_categoria ?? 'erro_runtime';
+        const errorMessage = modelOut.erro_motivo || 'Runtime Ollama indisponível; degrade sem IA.';
+        const mappedCode: GxErrorCode =
+          errorCategory === 'timeout' || errorCategory === 'cancelado'
+            ? 'prazo_excedido'
+            : 'indisponivel';
+        this.recordRuntimeFailure(errorCategory, errorMessage);
+        this.audit.record({
+          correlation_id: correlationId,
+          tarefa_id: taskId,
+          evento: 'runtime_degradado',
+          produto_id: request.produto_id,
+          ambiente: request.ambiente,
+          operacao_id: request.operacao_id,
+          estado_final: 'Falhou',
+          motivo_codigo: mappedCode,
+          modelo_versao: modelOut.modelo_versao,
+          classes_de_dado: metaClasses,
+          campos_autorizados_nomes: metaFields,
+          duracao_ms: modelOut.latencia_ms,
+          detalhes: {
+            erro_categoria: errorCategory,
+            circuit_breaker: this.getCircuitBreakerStatus().estado,
+          },
+        });
+        machine.transition('Falhou', '06-Runtime', errorMessage);
         const response = this.buildFailureResponse({
           status: 'indisponivel',
           taskState: machine.state,
-          code: 'indisponivel',
-          message: modelOut.erro_motivo || 'Runtime Ollama indisponível; degrade sem IA.',
+          code: mappedCode,
+          message: errorMessage,
           taskId,
           correlationId,
           startedAt,

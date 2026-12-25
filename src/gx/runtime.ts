@@ -6,6 +6,8 @@
 
 import type {
   DeploymentEnv,
+  OllamaDiagnosticReport,
+  QualitySuiteReport,
   RuntimeAdapterMode,
   RuntimeStatusSummary,
   SelfCheckResult,
@@ -35,8 +37,9 @@ import {
 import { IsolatedMemoryBoundary } from './layers/08-memoria-conhecimento.ts';
 import { ControlledToolRegistry } from './layers/09-ferramentas.ts';
 import { SanitizedAuditLog } from './layers/10-auditoria-validacao.ts';
+import { runQualitySuite } from './quality/quality-suite.ts';
 
-export const FOUNDATION_VERSION = '0.1.2-missao-01-hardened';
+export const FOUNDATION_VERSION = '0.2.0-missao-02-runtime-prep';
 
 export class GxEngine {
   readonly serverConfig: GxServerConfig;
@@ -49,6 +52,9 @@ export class GxEngine {
   readonly simulatedProvider: SimulatedQwenProvider;
   readonly ollamaProvider: OllamaQwenProvider;
   readonly orchestrator: GxOrchestrator;
+
+  private lastDiagnostic: OllamaDiagnosticReport | null = null;
+  private lastQualityReport: QualitySuiteReport | null = null;
 
   constructor(options?: {
     initialMode?: RuntimeAdapterMode;
@@ -111,8 +117,32 @@ export class GxEngine {
     this.orchestrator.setProvider(mode === 'ollama' ? this.ollamaProvider : this.simulatedProvider);
   }
 
+  async runRuntimeDiagnostic(options?: {
+    runInferenceProbe?: boolean;
+  }): Promise<OllamaDiagnosticReport> {
+    const report = await this.ollamaAdapter.runDiagnostic({
+      runInferenceProbe: options?.runInferenceProbe === true,
+      circuitBreakerState: this.orchestrator.getCircuitBreakerStatus().estado,
+    });
+    this.lastDiagnostic = report;
+    return report;
+  }
+
+  async runQualityEvaluation(targetMode?: RuntimeAdapterMode): Promise<QualitySuiteReport> {
+    const effectiveMode = targetMode ?? this.orchestrator.getRuntimeMode();
+    const report = await runQualitySuite({
+      targetMode: effectiveMode,
+      ollamaAdapter: this.ollamaAdapter,
+      maxContextChars: this.orchestrator.config.maxContextChars,
+      allowSimulationControls: this.serverConfig.simulationControlsEnabled,
+    });
+    this.lastQualityReport = report;
+    return report;
+  }
+
   async getStatusSummary(): Promise<RuntimeStatusSummary> {
     const health = await this.ollamaAdapter.checkHealth(700);
+    const failureMetrics = this.orchestrator.getRuntimeFailureMetrics();
     return {
       versao_fundacao: FOUNDATION_VERSION,
       versao_contrato: 'gx-v1-foundation',
@@ -132,7 +162,15 @@ export class GxEngine {
       modelo_referencia: 'qwen3:8b',
       ollama_endpoint_configurado: this.ollamaAdapter.getConfiguredEndpoint(),
       ollama_acessivel: health.acessivel,
+      ollama_modelo_disponivel: health.modelo_disponivel,
+      ollama_versao: health.runtime_versao,
+      ollama_latencia_ms: health.latencia_ms,
+      ollama_erro_categoria: health.erro_categoria,
       ollama_motivo: health.motivo,
+      falhas_runtime_sessao: failureMetrics.falhas_runtime_sessao,
+      ultima_falha_runtime: failureMetrics.ultima_falha_runtime,
+      ultimo_diagnostico: this.lastDiagnostic,
+      ultimo_teste_qualidade: this.lastQualityReport,
       memoria_persistente: false,
       monitoramento_continuo: false,
       gemini_api_dependencia: false,

@@ -841,6 +841,114 @@ app.post(
   },
 );
 
+// Diagnóstico técnico real sob demanda do runtime Ollama privado (Missão 02)
+app.post(
+  '/api/gx/v1/runtime/diagnostic',
+  requirePermission('governance:self_check'),
+  async (req: Request, res: Response) => {
+    let runInferenceProbe = false;
+    if (req.body !== undefined && isPlainObject(req.body)) {
+      const unexpected = hasOnlyKeys(req.body, new Set(['run_inference_probe']));
+      if (unexpected.length > 0) {
+        res.status(400).json({
+          codigo: 'contexto_invalido',
+          mensagem: 'Parâmetros não permitidos no diagnóstico do runtime.',
+        });
+        return;
+      }
+      if (
+        req.body.run_inference_probe !== undefined &&
+        typeof req.body.run_inference_probe !== 'boolean'
+      ) {
+        res.status(400).json({
+          codigo: 'contexto_invalido',
+          mensagem: 'Campo run_inference_probe deve ser booleano.',
+        });
+        return;
+      }
+      runInferenceProbe = req.body.run_inference_probe === true;
+    }
+
+    const report = await engine.runRuntimeDiagnostic({ runInferenceProbe });
+    engine.audit.record({
+      correlation_id: 'gov_runtime_diag',
+      tarefa_id: 'gov_runtime_diag',
+      evento: 'decisao_administrativa',
+      produto_id: 'governanca_interna',
+      ambiente: engine.serverConfig.ambiente,
+      operacao_id: 'executar_diagnostico_ollama',
+      motivo_codigo: report.servico_disponivel ? 'servico_acessivel' : 'servico_indisponivel',
+      detalhes: {
+        operador_id: req.gxOperator?.operador_id ?? 'desconhecido',
+        funcao: req.gxOperator?.funcao ?? 'desconhecida',
+        servico_disponivel: report.servico_disponivel,
+        modelo_disponivel: report.modelo_disponivel,
+        capacidade_inferencia: report.capacidade_inferencia,
+        erro_categoria: report.erro_categoria,
+      },
+    });
+    res.json(report);
+  },
+);
+
+// Execução isolada da bateria sintética de qualidade PT-BR (Missão 02)
+app.post(
+  '/api/gx/v1/runtime/quality-suite',
+  requirePermission('governance:self_check'),
+  async (req: Request, res: Response) => {
+    let targetMode: RuntimeAdapterMode = engine.orchestrator.getRuntimeMode();
+    if (req.body !== undefined && isPlainObject(req.body)) {
+      const unexpected = hasOnlyKeys(req.body, new Set(['target_mode']));
+      if (unexpected.length > 0) {
+        res.status(400).json({
+          codigo: 'contexto_invalido',
+          mensagem: 'Parâmetros não permitidos na bateria de qualidade.',
+        });
+        return;
+      }
+      if (req.body.target_mode !== undefined) {
+        if (req.body.target_mode !== 'simulated' && req.body.target_mode !== 'ollama') {
+          res.status(400).json({
+            codigo: 'contexto_invalido',
+            mensagem: 'target_mode inválido. Use "simulated" ou "ollama".',
+          });
+          return;
+        }
+        targetMode = req.body.target_mode;
+      }
+    }
+
+    if (targetMode === 'simulated' && !engine.serverConfig.simulationControlsEnabled) {
+      res.status(403).json({
+        codigo: 'nao_autorizado',
+        mensagem: 'Execução simulada está desabilitada pela política deste ambiente.',
+      });
+      return;
+    }
+
+    const report = await engine.runQualityEvaluation(targetMode);
+    engine.audit.record({
+      correlation_id: 'gov_quality_suite',
+      tarefa_id: 'gov_quality_suite',
+      evento: 'decisao_administrativa',
+      produto_id: 'governanca_interna',
+      ambiente: engine.serverConfig.ambiente,
+      operacao_id: 'executar_bateria_qualidade',
+      motivo_codigo: report.status_geral,
+      detalhes: {
+        operador_id: req.gxOperator?.operador_id ?? 'desconhecido',
+        funcao: req.gxOperator?.funcao ?? 'desconhecida',
+        modo_execucao: report.modo_execucao,
+        inferencia_real_qwen: report.inferencia_real_qwen,
+        aprovados: report.aprovados,
+        reprovados: report.reprovados,
+        nao_executados: report.nao_executados,
+      },
+    });
+    res.json(report);
+  },
+);
+
 // Qualquer outra rota /api/* retorna 404 JSON explícito
 app.all('/api/*', (_req: Request, res: Response) => {
   res.status(404).json({
