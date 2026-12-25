@@ -39,9 +39,9 @@ import { IndependentPolicyEngine, redactSecrets } from './03-politica-seguranca.
 import { INSTRUCTIONS_VERSION, assembleMinimalContext } from './04-contexto-minimo.ts';
 import type { ModelProvider } from './07-modelo-qwen.ts';
 import { IsolatedMemoryBoundary } from './08-memoria-conhecimento.ts';
-import {
+import type {
   ControlledToolRegistry,
-  type InternalTicketIssuer,
+  InternalTicketIssuer,
 } from './09-ferramentas.ts';
 import { SanitizedAuditLog, validateModelOutput } from './10-auditoria-validacao.ts';
 import { operatorHasPermission } from '../security/operator-auth.ts';

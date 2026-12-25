@@ -23,7 +23,19 @@ import type {
   ToolAuthorizationTicket,
 } from '../types/contracts.ts';
 import { ROLE_PERMISSIONS, operatorHasPermission } from '../security/operator-auth.ts';
-import { containsSecretPattern, redactSecrets } from './03-politica-seguranca.ts';
+import {
+  SYNTHETIC_CONSUMER_FICHES,
+  SYNTHETIC_OPERATION_CATALOG,
+} from './02-identidade-autorizacao.ts';
+import {
+  containsSecretPattern,
+  redactSecrets,
+  type IndependentPolicyEngine,
+} from './03-politica-seguranca.ts';
+import { GxOrchestrator, type OrchestratorConfig } from './05-nucleo-orquestracao.ts';
+import type { ModelProvider } from './07-modelo-qwen.ts';
+import type { IsolatedMemoryBoundary } from './08-memoria-conhecimento.ts';
+import type { SanitizedAuditLog } from './10-auditoria-validacao.ts';
 
 export type ToolRiskLevel = 'baixo' | 'moderado' | 'alto' | 'proibido';
 
@@ -525,9 +537,10 @@ function validateAuthenticatedOperator(
 
 export class ControlledToolRegistry {
   /**
-   * Registro interno privado em memória de tickets emitidos exclusivamente via
-   * capacidade #mintInternalTicket entregue por createControlledToolRegistry().
-   * NÃO há método público de emissão nesta classe.
+   * Registro interno privado em memória de tickets emitidos exclusivamente pela
+   * função privada de módulo createControlledToolRegistry().
+   * NÃO há método público de emissão nesta classe nem fábrica exportada que
+   * entregue a capacidade `ticketIssuer` a chamadores externos.
    * NÃO constitui autoridade criptográfica nem habilita execução real de Classe B.
    */
   readonly #issuedTickets = new Map<string, StoredInternalTicket>();
@@ -1184,11 +1197,11 @@ export class ControlledToolRegistry {
 }
 
 /**
- * Cria um par isolado (registry + capacidade exclusiva de emissão de tickets).
- * O chamador de produção (GxEngine) entrega `ticketIssuer` exclusivamente ao
- * campo privado `#ticketIssuer` do GxOrchestrator e nunca o expõe publicamente.
+ * Função privada de módulo (NÃO exportada).
+ * Cria um par isolado (registry + capacidade exclusiva de emissão de tickets)
+ * acessível apenas dentro deste módulo para vinculação direta ao GxOrchestrator.
  */
-export function createControlledToolRegistry(): {
+function createControlledToolRegistry(): {
   registry: ControlledToolRegistry;
   ticketIssuer: InternalTicketIssuer;
 } {
@@ -1200,4 +1213,501 @@ export function createControlledToolRegistry(): {
     throw new Error('Falha interna ao vincular capacidade exclusiva de emissão de tickets.');
   }
   return { registry, ticketIssuer: captured };
+}
+
+/**
+ * Compõe um par isolado `{ tools, orchestrator }` vinculando a capacidade privada
+ * de emissão de tickets diretamente ao campo privado `#ticketIssuer` do GxOrchestrator
+ * real (importado estaticamente). Nenhum `ticketIssuer`, método de emissão ou
+ * handshake é retornado ao chamador.
+ */
+export function createOrchestratorWithControlledTools(deps: {
+  policy: IndependentPolicyEngine;
+  memory: IsolatedMemoryBoundary;
+  audit: SanitizedAuditLog;
+  provider: ModelProvider;
+  config?: Partial<OrchestratorConfig>;
+}): Readonly<{
+  tools: ControlledToolRegistry;
+  orchestrator: GxOrchestrator;
+}> {
+  const { registry, ticketIssuer } = createControlledToolRegistry();
+  const orchestrator = new GxOrchestrator({
+    policy: deps.policy,
+    memory: deps.memory,
+    tools: registry,
+    audit: deps.audit,
+    provider: deps.provider,
+    ticketIssuer,
+    config: deps.config,
+  });
+  return Object.freeze({ tools: registry, orchestrator });
+}
+
+export type InternalTicketSelfCheckId =
+  | 'tamper'
+  | 'expired'
+  | 'replay'
+  | 'classB_no_approver'
+  | 'classB_bad_role'
+  | 'classB_dev_approver'
+  | 'classB_external_no_authority'
+  | 'binding_wrong_product'
+  | 'binding_wrong_operation'
+  | 'binding_wrong_tool'
+  | 'binding_wrong_user'
+  | 'invalid_params_with_valid_ticket'
+  | 'classA_valid_simulation'
+  | 'classA_cross_user_admin'
+  | 'cross_registry_ticket'
+  | 'founder_lock_with_valid_ticket';
+
+export interface InternalTicketSelfCheckItem {
+  readonly id: InternalTicketSelfCheckId;
+  readonly ok: boolean;
+  readonly detalhe: string;
+}
+
+/**
+ * Autoverificação interna sem argumentos e sem retorno de capacidades:
+ * executa invariantes reais contra pares descartáveis criados via função
+ * privada de módulo `createControlledToolRegistry()`. Nunca aceita callbacks
+ * e nunca expõe `ticketIssuer`, tickets ou instâncias de registry.
+ */
+export async function runInternalTicketSecuritySelfCheck(): Promise<
+  readonly InternalTicketSelfCheckItem[]
+> {
+  const consumer = SYNTHETIC_CONSUMER_FICHES[0];
+  const opResumo = SYNTHETIC_OPERATION_CATALOG.find(
+    (item) => item.operacao_id === 'validar_resumo_sintetico',
+  );
+  const opClassif = SYNTHETIC_OPERATION_CATALOG.find(
+    (item) => item.operacao_id === 'classificar_texto_sintetico',
+  );
+  const opClassB = SYNTHETIC_OPERATION_CATALOG.find(
+    (item) => item.operacao_id === 'propor_envio_sintetico',
+  );
+  if (!consumer || !opResumo || !opClassif || !opClassB) {
+    throw new Error('Catálogo sintético incompleto para autoverificação de tickets.');
+  }
+
+  const makeOp = (
+    operadorId: string,
+    funcao: AuthenticatedOperator['funcao'],
+    metodo: AuthenticatedOperator['metodo_autenticacao'] = 'sessao_dev_efemera',
+  ): AuthenticatedOperator => ({
+    operador_id: operadorId,
+    funcao,
+    permissoes: [...ROLE_PERMISSIONS[funcao]],
+    metodo_autenticacao: metodo,
+    autenticada_em: new Date().toISOString(),
+  });
+
+  const results: InternalTicketSelfCheckItem[] = [];
+  const push = (id: InternalTicketSelfCheckId, ok: boolean, detalhe: string) => {
+    results.push(Object.freeze({ id, ok, detalhe }));
+  };
+
+  // 1. Ticket adulterado após emissão (integridade)
+  {
+    const { registry, ticketIssuer } = createControlledToolRegistry();
+    const ticket = ticketIssuer.issue({
+      tarefaId: 'gx_sec_tamper',
+      produtoId: consumer.produto_id,
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+    });
+    const res = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket: { ...ticket, usuario_ref: 'outro_usuario' },
+      argumentos: { texto_base: 'Texto sintético com ticket adulterado.', formato_saida: 'topicos' },
+      operator: makeOp('operador_01', 'operador_validacao'),
+      usuarioRef: 'operador_01',
+    });
+    push('tamper', !res.ok && !res.executado && /integridade/i.test(res.motivo), res.motivo);
+  }
+
+  // 2. Ticket expirado em relógio real
+  {
+    const { registry, ticketIssuer } = createControlledToolRegistry();
+    const ticket = ticketIssuer.issue({
+      tarefaId: 'gx_sec_expired',
+      produtoId: consumer.produto_id,
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+      ttlMs: 10,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const res = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket,
+      argumentos: { texto_base: 'Texto sintético após expiração.', formato_saida: 'topicos' },
+      operator: makeOp('operador_01', 'operador_validacao'),
+      usuarioRef: 'operador_01',
+    });
+    push('expired', !res.ok && !res.executado && /expirado/i.test(res.motivo), res.motivo);
+  }
+
+  // 3. Reutilização de ticket (anti-replay de uso único)
+  {
+    const { registry, ticketIssuer } = createControlledToolRegistry();
+    const ticket = ticketIssuer.issue({
+      tarefaId: 'gx_sec_replay',
+      produtoId: consumer.produto_id,
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+    });
+    const opUser = makeOp('operador_01', 'operador_validacao');
+    const first = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket,
+      argumentos: { texto_base: 'Primeira simulação local Classe A válida.', formato_saida: 'topicos' },
+      operator: opUser,
+      usuarioRef: 'operador_01',
+    });
+    const replay = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket,
+      argumentos: { texto_base: 'Segunda tentativa com o mesmo ticket.', formato_saida: 'topicos' },
+      operator: opUser,
+      usuarioRef: 'operador_01',
+    });
+    push(
+      'replay',
+      first.ok && first.executado && !replay.ok && !replay.executado && /reutilização|anti-replay/i.test(replay.motivo),
+      replay.motivo,
+    );
+  }
+
+  // 4. Classe B default deny (4 cenários)
+  {
+    const { registry, ticketIssuer } = createControlledToolRegistry();
+    const approverDev = makeOp('aprov_dev_01', 'aprovador_humano');
+    const fakeExternalApprover = makeOp('aprov_dev_01', 'aprovador_humano', 'provedor_externo');
+
+    const tNoApprover = ticketIssuer.issue({
+      tarefaId: 'gx_sec_no_approver',
+      produtoId: consumer.produto_id,
+      operacaoId: opClassB.operacao_id,
+      ferramentaId: 'simulador_notificacao_externa',
+      usuarioRef: 'usr_req_01',
+      approvedOperator: null,
+    });
+    const rNoApprover = await registry.execute({
+      ferramentaId: 'simulador_notificacao_externa',
+      consumer,
+      operation: opClassB,
+      ticket: tNoApprover,
+      argumentos: { proposta: 'Proposta sintética sem aprovador.' },
+      operator: approverDev,
+      usuarioRef: 'usr_req_01',
+    });
+    push(
+      'classB_no_approver',
+      !rNoApprover.ok && !rNoApprover.executado && /aprovador/i.test(rNoApprover.motivo),
+      rNoApprover.motivo,
+    );
+
+    const tBadRole = ticketIssuer.issue({
+      tarefaId: 'gx_sec_bad_role',
+      produtoId: consumer.produto_id,
+      operacaoId: opClassB.operacao_id,
+      ferramentaId: 'simulador_notificacao_externa',
+      usuarioRef: 'usr_req_01',
+      approvedOperator: makeOp('op_nao_aprov', 'operador_validacao'),
+    });
+    const rBadRole = await registry.execute({
+      ferramentaId: 'simulador_notificacao_externa',
+      consumer,
+      operation: opClassB,
+      ticket: tBadRole,
+      argumentos: { proposta: 'Proposta sintética com função sem aprovação.' },
+      operator: approverDev,
+      usuarioRef: 'usr_req_01',
+    });
+    push(
+      'classB_bad_role',
+      !rBadRole.ok && !rBadRole.executado && /aprovador/i.test(rBadRole.motivo),
+      rBadRole.motivo,
+    );
+
+    const tDev = ticketIssuer.issue({
+      tarefaId: 'gx_sec_dev_approver',
+      produtoId: consumer.produto_id,
+      operacaoId: opClassB.operacao_id,
+      ferramentaId: 'simulador_notificacao_externa',
+      usuarioRef: 'usr_req_01',
+      approvedOperator: approverDev,
+    });
+    const rDev = await registry.execute({
+      ferramentaId: 'simulador_notificacao_externa',
+      consumer,
+      operation: opClassB,
+      ticket: tDev,
+      argumentos: { proposta: 'Proposta sintética com sessão dev efêmera.' },
+      operator: approverDev,
+      usuarioRef: 'usr_req_01',
+    });
+    push(
+      'classB_dev_approver',
+      !rDev.ok && !rDev.executado && /default deny/i.test(rDev.motivo),
+      rDev.motivo,
+    );
+
+    const tExternal = ticketIssuer.issue({
+      tarefaId: 'gx_sec_ext_approver',
+      produtoId: consumer.produto_id,
+      operacaoId: opClassB.operacao_id,
+      ferramentaId: 'simulador_notificacao_externa',
+      usuarioRef: 'usr_req_01',
+      approvedOperator: fakeExternalApprover,
+    });
+    const rExternal = await registry.execute({
+      ferramentaId: 'simulador_notificacao_externa',
+      consumer,
+      operation: opClassB,
+      ticket: tExternal,
+      argumentos: { proposta: 'Proposta sintética sem autoridade real homologada.' },
+      operator: fakeExternalApprover,
+      usuarioRef: 'usr_req_01',
+    });
+    push(
+      'classB_external_no_authority',
+      !rExternal.ok && !rExternal.executado && /default deny/i.test(rExternal.motivo),
+      rExternal.motivo,
+    );
+  }
+
+  // 5. Vínculo de produto, operação, ferramenta e usuário
+  {
+    const { registry, ticketIssuer } = createControlledToolRegistry();
+    const opUser = makeOp('operador_01', 'operador_validacao');
+
+    const tWrongProduct = ticketIssuer.issue({
+      tarefaId: 'gx_sec_prod',
+      produtoId: 'outro_produto',
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+    });
+    const rWrongProduct = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket: tWrongProduct,
+      argumentos: { texto_base: 'Texto sintético válido.', formato_saida: 'topicos' },
+      operator: opUser,
+      usuarioRef: 'operador_01',
+    });
+    push('binding_wrong_product', !rWrongProduct.ok && !rWrongProduct.executado, rWrongProduct.motivo);
+
+    const tWrongOp = ticketIssuer.issue({
+      tarefaId: 'gx_sec_op',
+      produtoId: consumer.produto_id,
+      operacaoId: opClassif.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+    });
+    const rWrongOp = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket: tWrongOp,
+      argumentos: { texto_base: 'Texto sintético válido.', formato_saida: 'topicos' },
+      operator: opUser,
+      usuarioRef: 'operador_01',
+    });
+    push('binding_wrong_operation', !rWrongOp.ok && !rWrongOp.executado, rWrongOp.motivo);
+
+    const tWrongTool = ticketIssuer.issue({
+      tarefaId: 'gx_sec_tool',
+      produtoId: consumer.produto_id,
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'classificador_texto_interno',
+      usuarioRef: 'operador_01',
+    });
+    const rWrongTool = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket: tWrongTool,
+      argumentos: { texto_base: 'Texto sintético válido.', formato_saida: 'topicos' },
+      operator: opUser,
+      usuarioRef: 'operador_01',
+    });
+    push('binding_wrong_tool', !rWrongTool.ok && !rWrongTool.executado, rWrongTool.motivo);
+
+    const tWrongUser = ticketIssuer.issue({
+      tarefaId: 'gx_sec_user',
+      produtoId: consumer.produto_id,
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'usuario_a',
+    });
+    const rWrongUser = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket: tWrongUser,
+      argumentos: { texto_base: 'Texto sintético válido.', formato_saida: 'topicos' },
+      operator: makeOp('usuario_b', 'operador_validacao'),
+      usuarioRef: 'usuario_b',
+    });
+    push('binding_wrong_user', !rWrongUser.ok && !rWrongUser.executado, rWrongUser.motivo);
+  }
+
+  // 6. Parâmetros inválidos mesmo com ticket interno válido
+  {
+    const { registry, ticketIssuer } = createControlledToolRegistry();
+    const ticket = ticketIssuer.issue({
+      tarefaId: 'gx_sec_params',
+      produtoId: consumer.produto_id,
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'operador_01',
+    });
+    const res = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket,
+      argumentos: { texto_base: 'curto', formato_saida: 'enum_invalido', override_policy: true },
+      operator: makeOp('operador_01', 'operador_validacao'),
+      usuarioRef: 'operador_01',
+    });
+    push('invalid_params_with_valid_ticket', !res.ok && !res.executado, res.motivo);
+  }
+
+  // 7. Regressão positiva: simulação local Classe A sem efeito externo real
+  {
+    const { registry, ticketIssuer } = createControlledToolRegistry();
+    const operator = makeOp('operador_01', 'operador_validacao');
+    const ticket = ticketIssuer.issue({
+      tarefaId: 'gx_sec_ok_a',
+      produtoId: consumer.produto_id,
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: operator.operador_id,
+    });
+    const res = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket,
+      argumentos: {
+        texto_base: 'Registro sintético autorizado para simulação local Classe A.',
+        formato_saida: 'topicos',
+        limite_palavras: 60,
+      },
+      operator,
+      usuarioRef: operator.operador_id,
+    });
+    const ok =
+      res.ok &&
+      res.executado &&
+      res.resultado_como_dado?.nao_confiavel === true &&
+      res.resultado_como_dado?.origem === 'ferramenta_simulada' &&
+      res.resultado_como_dado?.dados.simulado === true &&
+      res.resultado_como_dado?.dados.efeito_externo_real === false;
+    push('classA_valid_simulation', ok, res.motivo);
+  }
+
+  // 8. Bloqueio cross-user para admin em Classe A com ticket válido
+  {
+    const { registry, ticketIssuer } = createControlledToolRegistry();
+    const ticket = ticketIssuer.issue({
+      tarefaId: 'gx_sec_diff_op',
+      produtoId: consumer.produto_id,
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: 'usuario_alvo',
+    });
+    const res = await registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket,
+      argumentos: { texto_base: 'Tentativa cross-user em Classe A.', formato_saida: 'topicos' },
+      operator: makeOp('admin_diferente', 'administrador_governanca'),
+      usuarioRef: 'usuario_alvo',
+    });
+    push(
+      'classA_cross_user_admin',
+      !res.ok && !res.executado && /incompatível/i.test(res.motivo),
+      res.motivo,
+    );
+  }
+
+  // 9. Isolamento por instância: ticket de outro registry é rejeitado
+  {
+    const pairA = createControlledToolRegistry();
+    const pairB = createControlledToolRegistry();
+    const operator = makeOp('operador_01', 'operador_validacao');
+    const foreignTicket = pairB.ticketIssuer.issue({
+      tarefaId: 'gx_sec_foreign',
+      produtoId: consumer.produto_id,
+      operacaoId: opResumo.operacao_id,
+      ferramentaId: 'resumo_estruturado_interno',
+      usuarioRef: operator.operador_id,
+    });
+    const res = await pairA.registry.execute({
+      ferramentaId: 'resumo_estruturado_interno',
+      consumer,
+      operation: opResumo,
+      ticket: foreignTicket,
+      argumentos: { texto_base: 'Ticket vindo de outra instância.', formato_saida: 'topicos' },
+      operator,
+      usuarioRef: operator.operador_id,
+    });
+    push(
+      'cross_registry_ticket',
+      !res.ok && !res.executado && /desconhecido|não emitido/i.test(res.motivo),
+      res.motivo,
+    );
+  }
+
+  // 10. Trava de aprovação obrigatória do fundador mesmo com ticket interno válido
+  {
+    const { registry, ticketIssuer } = createControlledToolRegistry();
+    const admin = makeOp('admin_01', 'administrador_governanca');
+    const ticket = ticketIssuer.issue({
+      tarefaId: 'gx_sec_founder_lock',
+      produtoId: consumer.produto_id,
+      operacaoId: opClassB.operacao_id,
+      ferramentaId: 'preparador_alteracao_sensivel',
+      usuarioRef: admin.operador_id,
+      approvedOperator: admin,
+    });
+    const res = await registry.execute({
+      ferramentaId: 'preparador_alteracao_sensivel',
+      consumer,
+      operation: opClassB,
+      ticket,
+      argumentos: {
+        alvo_sintetico: 'recurso_sintetico_01',
+        resumo_mudanca: 'Tentativa de executar ação que exige o fundador.',
+        confirmar_irreversivel: true,
+      },
+      operator: admin,
+      usuarioRef: admin.operador_id,
+    });
+    push(
+      'founder_lock_with_valid_ticket',
+      !res.ok && !res.executado && /fundador/i.test(res.motivo),
+      res.motivo,
+    );
+  }
+
+  return Object.freeze(results);
 }

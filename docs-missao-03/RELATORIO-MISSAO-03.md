@@ -4,83 +4,63 @@
 
 - **Produto:** GX-IA-EX — Inteligência Própria (Grupo X Soluções Tecnológicas de Impacto)
 - **Repositório operacional oficial:** `claudiorobertomelo08-blip/Intelig-ncia-artificial-` (branch `main`, intencionalmente público por decisão expressa do fundador)
-- **Baseline sincronizada anterior a esta correção:** `01b8beb4bfbd2bef44eff8f3d1af51a9ea4c83bb` (entrega principal e primeira correção de `execute()` da Missão 03 já sincronizadas no GitHub)
-- **Baseline anterior à Missão 03:** `c04b97df0cfd0aac4cad5e4f16629db3e198501d` (Missão 02)
+- **Baseline já sincronizada anterior a este ajuste:** `c676719c2d4d4b0984277305a5d67f325cf12360` (contém as 6 alterações de RBAC obrigatório e encapsulamento inicial da emissão de tickets — **já sincronizada pelo fundador no GitHub**, não está mais pendente)
+- **Baselines anteriores:** `01b8beb4bfbd2bef44eff8f3d1af51a9ea4c83bb` (entrega principal e primeira correção de `execute()` da Missão 03) e `c04b97df0cfd0aac4cad5e4f16629db3e198501d` (Missão 02)
 - **Referência documental oficial:** `claudiorobertomelo08-blip/GX-ia-ex-` (`main @ 4bb4473`, pasta `docs/00..18` + `registro-de-transferencia.md` preservada integralmente)
-- **Situação desta rodada:** última correção técnica de segurança aplicada e validada **no workspace local**, aguardando revisão e sincronização manual pelo fundador no repositório oficial (nenhum commit, push, merge, publicação ou deploy executado pelo assistente)
+- **Situação desta rodada:** ajuste final de fechamento aplicado e validado **no workspace local** a partir de `c676719c2d4d4b0984277305a5d67f325cf12360`. **Somente as alterações desta última rodada** (os 5 arquivos listados na seção 3) aguardam revisão e sincronização manual pelo fundador no repositório oficial.
 
 ---
 
-## 2. Correções de segurança desta rodada (a partir de `01b8beb`)
+## 2. Histórico resumido da rodada anterior já sincronizada (`c676719`)
 
-### 2.1. Autorização RBAC obrigatória em `execute()` (eliminação de bypass por `operator` / `usuarioRef` ausente)
-- **Lacuna anterior:** em `src/gx/layers/09-ferramentas.ts`, os campos `operator` e `usuarioRef` eram opcionais; quando omitidos (`undefined`), a verificação RBAC e a coerência de usuário podiam ser puladas.
-- **Correção aplicada:**
-  - `operator: AuthenticatedOperator` e `usuarioRef: string` agora são **obrigatórios** em `ToolExecutionInput` (com verificação em tempo de execução contra `undefined`, `null`, tipo inválido ou string vazia).
-  - Nova função `validateAuthenticatedOperator(operator, tool)` garante: formato seguro de `operador_id`, função reconhecida em `ROLE_PERMISSIONS`, `metodo_autenticacao` válido, `autenticada_em` ISO válido, lista de `permissoes` não vazia **sem permissões estranhas à função** (impede inflação de privilégios declarativa), exigência de `tool.permissoes_operador_minimas.length > 0` e verificação de todas as permissões via `operatorHasPermission`.
-  - Coerência de usuário obrigatória: `usuarioRef` deve coincidir exatamente com `verified.usuario_ref` do ticket; em Classe `A`, `verifiedOperator.operador_id === verified.usuario_ref` **sem exceção cross-user para `administrador_governanca`**.
-  - Em `src/gx/layers/05-nucleo-orquestracao.ts`, `executeApprovedTask` também falha fechado (*fail-closed*) se `!this.#ticketIssuer || !approvedOperator`.
-
-### 2.2. Encapsulamento da emissão de tickets internos (remoção de `issueInternalTicket()` público)
-- **Lacuna anterior:** `issueInternalTicket()` era método público na classe `ControlledToolRegistry`, permitindo que qualquer chamador com referência à instância fabricasse tickets.
-- **Correção aplicada:**
-  - Removido completamente qualquer método público de emissão de `ControlledToolRegistry`.
-  - Substituído por:
-    - Símbolo privado de módulo não exportado (`INTERNAL_ISSUER_HANDSHAKE`), impedindo vinculação externa arbitrária no construtor.
-    - Campo e métodos ECMAScript verdadeiramente privados (`#issuedTickets`, `#mintInternalTicket`, `#verifyAndConsumeTicket`) em `ControlledToolRegistry`.
-    - Fábrica `createControlledToolRegistry()` retornando `{ registry, ticketIssuer }` (capacidade congelada vinculada exclusivamente ao `#issuedTickets` daquele `registry`).
-    - `GxEngine` (`src/gx/runtime.ts`) entrega `ticketIssuer` apenas ao construtor de `GxOrchestrator`, que o guarda em campo privado `#ticketIssuer` (invisível e inacessível externamente).
-    - Nenhuma string, booleano ou objeto declarativo concede capacidade de emissão; tickets de outra instância são rejeitados como desconhecidos.
-  - Mantidos integralmente: integridade por comparação estrita contra o registro interno imutável, expiração por relógio real, consumo único síncrono (**anti-replay**), `default deny` incondicional para Classe `B`, bloqueio absoluto de Classe `C` e trava `exige_aprovacao_fundador`.
+- Em `c676719c2d4d4b0984277305a5d67f325cf12360` já foram sincronizadas e confirmadas:
+  - Obrigatoriedade de `operator` e `usuarioRef` em `ControlledToolRegistry.execute()`, `validateAuthenticatedOperator` (rejeitando arrays `permissoes` inflados/incompatíveis) e ausência de exceção cross-user para `administrador_governanca` na Classe `A`.
+  - Remoção do método público `issueInternalTicket()`, introdução de símbolo privado `INTERNAL_ISSUER_HANDSHAKE`, `#issuedTickets`, `#mintInternalTicket`, `#verifyAndConsumeTicket` e campo privado `#ticketIssuer` em `GxOrchestrator`.
+- **Resultados já relatados na rodada `c676719` (histórico, não referentes à execução desta rodada):** `npm run test:gx` com **46/46 aprovados** (13 Missão 01, 7 Missão 02, 26 Missão 03 `T01`–`T26`), `test:gx:live` `SKIP`, `vite build` sucesso, `tsc --noEmit` 0 erros, `bun install --frozen-lockfile` sem alterações e `bun audit` 0 vulnerabilidades.
 
 ---
 
-## 3. Arquivos modificados nesta correção
+## 3. Ajuste final desta rodada (a partir de `c676719`)
 
-Apenas estes **6 arquivos** foram alterados a partir de `01b8beb4bfbd2bef44eff8f3d1af51a9ea4c83bb`:
+### Questão residual corrigida
+- **Achado da revisão de `c676719`:** `createControlledToolRegistry()` permanecia exportada em `src/gx/layers/09-ferramentas.ts`, permitindo que qualquer módulo importador obtivesse diretamente o objeto `ticketIssuer`.
+- **Correção mínima aplicada:**
+  - `createControlledToolRegistry()` deixou de ser exportada em `src/gx/layers/09-ferramentas.ts` (tornou-se função **estritamente privada de módulo**).
+  - Introduzida `createOrchestratorWithControlledTools(deps)` em `src/gx/layers/09-ferramentas.ts`, que importa `GxOrchestrator` estaticamente, cria `{ registry, ticketIssuer }` via função privada de módulo, injeta `ticketIssuer` diretamente no campo privado `#ticketIssuer` do `GxOrchestrator` real e retorna **exclusivamente** `Object.freeze({ tools, orchestrator })`. Nenhum `ticketIssuer`, método de emissão ou handshake é retornado ao chamador.
+  - Em `src/gx/layers/05-nucleo-orquestracao.ts`, os imports de `ControlledToolRegistry` e `InternalTicketIssuer` foram convertidos para `import type` (evitando dependência circular em runtime).
+  - Em `src/gx/runtime.ts`, `GxEngine` passou a chamar `createOrchestratorWithControlledTools(...)` — nem o próprio `GxEngine` recebe ou armazena `ticketIssuer`.
+  - Para preservar integralmente as verificações de integridade, expiração em relógio real, anti-replay, Classe `B` (`default deny`), vínculo de produto/operação/ferramenta/usuário, parâmetros inválidos com ticket válido, simulação local Classe `A`, bloqueio cross-user admin, isolamento cross-registry e trava do fundador **sem** exportar `createControlledToolRegistry()`, foi adicionada `runInternalTicketSecuritySelfCheck()` em `src/gx/layers/09-ferramentas.ts` (zero argumentos, sem callbacks, cria pares descartáveis privados e retorna somente resultados congelados `{ id, ok, detalhe }` — nunca retorna `ticketIssuer`, tickets ou instâncias de registry).
+  - Novo teste `T27` em `tests/gx-tools-mission03.test.ts` comprova que os namespaces públicos de `09-ferramentas.ts`, `05-nucleo-orquestracao.ts` e `runtime.ts` não exportam `createControlledToolRegistry`, `ticketIssuer`, `issueInternalTicket` nem `INTERNAL_ISSUER_HANDSHAKE`, que `createOrchestratorWithControlledTools` retorna apenas `{ orchestrator, tools }`, que `engine`, `engine.tools`, `engine.orchestrator` e instâncias avulsas não expõem propriedades/métodos/símbolos de emissão (próprios ou no protótipo), e que `runInternalTicketSecuritySelfCheck()` não vaza capacidades.
+  - `T16` passou a incluir também teste ponta a ponta através de `GxEngine` (`submit` Classe `B` → `resolveHumanApproval` → emissão interna pelo orquestrador → bloqueio `default deny`).
 
-1. `src/gx/layers/09-ferramentas.ts` (`validateAuthenticatedOperator`, `operator`/`usuarioRef` obrigatórios sem exceção admin cross-user em Classe A, remoção de `issueInternalTicket()` público, símbolo privado + `#mintInternalTicket` + `#verifyAndConsumeTicket`, `createControlledToolRegistry()`)
-2. `src/gx/layers/05-nucleo-orquestracao.ts` (campo privado `#ticketIssuer`, bloqueio *fail-closed* se `#ticketIssuer` ou `approvedOperator` ausente)
-3. `src/gx/runtime.ts` (uso de `createControlledToolRegistry()` e passagem exclusiva de `ticketIssuer` para `GxOrchestrator`)
-4. `tests/gx-foundation.test.ts` (adequação das 5 chamadas do teste da Camada 09 ao novo contrato obrigatório de `operator` e `usuarioRef`, mantendo todas as asserções de bloqueio)
-5. `tests/gx-tools-mission03.test.ts` (migração para `createControlledToolRegistry()`, obrigatoriedade de `operator`/`usuarioRef` e adição dos testes `T21`–`T26`)
-6. `docs-missao-03/RELATORIO-MISSAO-03.md` (atualização deste fechamento técnico)
+### Arquivos modificados pendentes de sincronização (somente esta rodada)
+Apenas estes **5 arquivos** foram alterados a partir de `c676719c2d4d4b0984277305a5d67f325cf12360`:
+
+1. `src/gx/layers/09-ferramentas.ts` (`createControlledToolRegistry()` privada de módulo; `createOrchestratorWithControlledTools()` sem retorno de `ticketIssuer`; `runInternalTicketSecuritySelfCheck()` sem argumentos e sem retorno de capacidades)
+2. `src/gx/layers/05-nucleo-orquestracao.ts` (`import type` para `ControlledToolRegistry` e `InternalTicketIssuer`, evitando dependência circular em runtime)
+3. `src/gx/runtime.ts` (`GxEngine` usa `createOrchestratorWithControlledTools()` e não recebe `ticketIssuer`)
+4. `tests/gx-tools-mission03.test.ts` (remoção do import de `createControlledToolRegistry`, adequação de `T13`–`T26`, validação ponta a ponta Classe `B` em `T16` e adição de `T27`)
+5. `docs-missao-03/RELATORIO-MISSAO-03.md` (atualização deste fechamento técnico)
 
 ---
 
-## 4. Testes executados e resultados reais
+## 4. Verificações efetivamente executadas nesta rodada
 
-- **Suíte completa (`npm run test:gx`):** **46/46 aprovados**, 0 falhas, 0 cancelados, 0 pulados
+- **`npm run test:gx`:** **47/47 aprovados**, 0 falhas, 0 cancelados, 0 ignorados (`duration_ms 3025.143796`):
   - Missão 01 (`tests/gx-foundation.test.ts`): **13/13**
   - Missão 02 (`tests/gx-runtime-mission02.test.ts`): **7/7**
-  - Missão 03 (`tests/gx-tools-mission03.test.ts`): **26/26** (`T01`–`T26`)
+  - Missão 03 (`tests/gx-tools-mission03.test.ts`): **27/27** (`T01`–`T27`), incluindo o novo teste `T27` e os 16 itens congelados de `runInternalTicketSecuritySelfCheck()`
 - **`npm run test:gx:live`:** `SKIP` limpo offline (`GX_RUN_LIVE_OLLAMA_TESTS` desativado; nenhuma conexão ou inferência real simulada).
-- **Build (`vite build` via `compile_applet`):** sucesso.
+- **Build (`vite build` via `compile_applet`):** sucesso (`Build succeeded - the applet is compiled`).
 - **TypeScript / lint (`tsc --noEmit` via `lint_applet`):** sucesso, 0 erros.
-- **Dependências (`bun install --frozen-lockfile`):** sem alterações (`242` pacotes).
-- **Auditoria de dependências (`bun audit`):** `No vulnerabilities found` (`212` pacotes).
-
-### Cobertura obrigatória desta correção (`T01`–`T26`)
-| Cenário | Teste | Resultado |
-| --- | --- | --- |
-| Classe A sem operador (`undefined`/`null`) | `T21` | Bloqueada (`ok: false`, `executado: false`) |
-| Classe A com operador sem permissão ou permissões infladas | `T17`, `T22` | Bloqueada |
-| Operador associado a usuário diferente (incl. admin em Classe A) | `T18`, `T23` | Bloqueada |
-| Contexto `usuarioRef` ausente ou vazio | `T24` | Bloqueada |
-| Emissão de ticket fora do núcleo autorizado / cross-registry / símbolo falso | `T25` | Bloqueada (`issueInternalTicket` e `ticketIssuer` ausentes; ticket de outra instância rejeitado) |
-| Ticket falsificado ou adulterado | `T12`, `T13` | Bloqueado |
-| Ticket expirado (relógio real) | `T14` | Bloqueado |
-| Reutilização de ticket (anti-replay) | `T15` | 1ª simulação Classe A aceita; 2ª bloqueada |
-| Classe B sem autoridade externa confiável (`default deny`) | `T16` (+ `gx-foundation` 6 e 8) | Permanece bloqueada |
-| Classe C | `T10` | Permanece bloqueada |
-| Aprovação obrigatória do fundador (mesmo com ticket e operador válidos) | `T09`, `T26` | Permanece bloqueada em `execute()` (apenas `dry-run`) |
-| Regressão positiva permitida (simulação local Classe A) | `T08`, `T20` | `simulado: true`, `efeito_externo_real: false` |
+- **Dependências (`bun install --frozen-lockfile`):** sem alterações (`Checked 127 installs across 242 packages (no changes)`).
+- **Auditoria de dependências (`bun audit`):** `No vulnerabilities found (checked 212 packages)`.
 
 ---
 
 ## 5. Limitações que permanecem abertas
 
-- **Tickets e capacidade em memória (processo único Node.js):** o encapsulamento via `#issuedTickets`, `#ticketIssuer` e símbolo privado impede falsificação pela API pública e por objetos declarativos, mas **não substitui** isolamento entre processos, armazenamento persistente anti-replay nem assinatura/autoridade criptográfica externa em produção.
+- **Fronteira de processo único em memória:** `ticketIssuer`, `#issuedTickets` e `#ticketIssuer` operam em memória dentro de um único processo Node.js. A função `createOrchestratorWithControlledTools` permanece exportada para que `GxEngine` (e testes de composição) criem pares isolados `{ tools, orchestrator }`; embora nunca entregue `ticketIssuer` nem permita emitir tickets para `engine.tools`, ela não substitui isolamento entre processos, persistência anti-replay nem assinatura/autoridade criptográfica externa em produção.
 - **Ausência de identidade corporativa externa homologada:** não há OIDC/mTLS/IdP nem autoridade externa verificável de aprovação humana (motivo pelo qual Classe `B` permanece em `default deny`).
 - **Ausência de runtime real conectado:** Ollama + `qwen3:8b` não estão instalados/conectados nesta instância (`test:gx:live` permanece `SKIP`).
 - **Ausência de integração com produtos reais:** ARKA EX, Gospel X, PET X e demais produtos não estão conectados; nenhuma ferramenta executa efeito externo real.
@@ -90,6 +70,6 @@ Apenas estes **6 arquivos** foram alterados a partir de `01b8beb4bfbd2bef44eff8f
 
 ## 6. Encerramento técnico interno e sincronização manual
 
-- **Status interno da Missão 03:** pronta para **encerramento técnico interno** no estágio de fundação local com simulação controlada Classe `A` e bloqueio *fail-closed* para Classe `B`, Classe `C` e ações do fundador.
+- **Status interno da Missão 03:** pronta para **fechamento técnico interno** após revisão e sincronização manual deste ajuste final.
 - **Não autorizado / não realizado:** Missão 04 não iniciada; Ollama/Qwen não instalados; nenhuma infraestrutura, credencial ou integração real criada; nenhum deploy, publicação, commit, push ou merge realizado.
-- **Sincronização manual pelo fundador:** a partir de `main @ 01b8beb4bfbd2bef44eff8f3d1af51a9ea4c83bb`, sincronize exclusivamente os **6 arquivos** listados na seção 3 (sem `node_modules/`, `dist/` ou `.env` reais).
+- **Sincronização manual pelo fundador:** a partir de `main @ c676719c2d4d4b0984277305a5d67f325cf12360` (já sincronizada), sincronize exclusivamente os **5 arquivos** listados na seção 3 (sem `node_modules/`, `dist/` ou `.env` reais).

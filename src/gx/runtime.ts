@@ -21,7 +21,7 @@ import {
 import { SYNTHETIC_OPERATION_CATALOG } from './layers/02-identidade-autorizacao.ts';
 import { IndependentPolicyEngine } from './layers/03-politica-seguranca.ts';
 import {
-  GxOrchestrator,
+  type GxOrchestrator,
   IllegalStateTransitionError,
   TaskStateMachine,
 } from './layers/05-nucleo-orquestracao.ts';
@@ -37,7 +37,7 @@ import {
 import { IsolatedMemoryBoundary } from './layers/08-memoria-conhecimento.ts';
 import {
   type ControlledToolRegistry,
-  createControlledToolRegistry,
+  createOrchestratorWithControlledTools,
 } from './layers/09-ferramentas.ts';
 import { SanitizedAuditLog } from './layers/10-auditoria-validacao.ts';
 import { runQualitySuite } from './quality/quality-suite.ts';
@@ -84,8 +84,6 @@ export class GxEngine {
 
     this.policy = new IndependentPolicyEngine();
     this.memory = new IsolatedMemoryBoundary();
-    const toolPair = createControlledToolRegistry();
-    this.tools = toolPair.registry;
     this.audit = new SanitizedAuditLog(this.serverConfig.auditBufferSize);
     this.ollamaAdapter = new OllamaRuntimeAdapter({
       baseUrl: this.serverConfig.ollamaBaseUrl,
@@ -97,12 +95,10 @@ export class GxEngine {
 
     const mode = options?.initialMode ?? this.serverConfig.runtimeModeDefault;
 
-    this.orchestrator = new GxOrchestrator({
+    const toolOrchestrator = createOrchestratorWithControlledTools({
       policy: this.policy,
       memory: this.memory,
-      tools: this.tools,
       audit: this.audit,
-      ticketIssuer: toolPair.ticketIssuer,
       provider: mode === 'ollama' ? this.ollamaProvider : this.simulatedProvider,
       config: {
         maxConcurrency: this.serverConfig.maxConcurrency,
@@ -116,6 +112,8 @@ export class GxEngine {
             : ['desenvolvimento', 'validacao_sintetica'],
       },
     });
+    this.tools = toolOrchestrator.tools;
+    this.orchestrator = toolOrchestrator.orchestrator;
   }
 
   setRuntimeMode(mode: RuntimeAdapterMode): void {
