@@ -1,0 +1,6 @@
+{
+  "name": "GX-IA-EX — Fundação Técnica",
+  "description": "Fundação técnica modular da GX-IA-EX (Inteligência Própria do Grupo X): núcleo de orquestração, controles de política independentes, adaptador Ollama/Qwen 3:8B, modo simulado e degradação segura.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
