@@ -1,9 +1,13 @@
 import { useState } from 'react';
 import { Check, Play, X } from 'lucide-react';
-import type { GxResponsePayload } from '../gx/types/contracts.ts';
+import type { AuthenticatedOperator, GxResponsePayload } from '../gx/types/contracts.ts';
 import { SYNTHETIC_SCENARIOS, type SyntheticScenario } from './types.ts';
 
 interface LabViewProps {
+  operator: AuthenticatedOperator;
+  canSubmit: boolean;
+  canApproveClassB: boolean;
+  authFetch: (input: string, init?: RequestInit) => Promise<Response>;
   onAfterRun: () => void;
 }
 
@@ -31,14 +35,19 @@ function statusLabel(estado: GxResponsePayload['estado']): string {
   return map[estado];
 }
 
-export function LabView({ onAfterRun }: LabViewProps) {
+export function LabView({
+  operator,
+  canSubmit,
+  canApproveClassB,
+  authFetch,
+  onAfterRun,
+}: LabViewProps) {
   const [selectedId, setSelectedId] = useState<string>(SYNTHETIC_SCENARIOS[0].id);
   const [customText, setCustomText] = useState<string>(
     SYNTHETIC_SCENARIOS[0].payload.contexto[0].valor,
   );
   const [running, setRunning] = useState(false);
   const [approving, setApproving] = useState(false);
-  const [approverRef, setApproverRef] = useState('fundador_revisao');
   const [justification, setJustification] = useState('Revisado e autorizado para simulação isolada.');
   const [response, setResponse] = useState<GxResponsePayload | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -62,7 +71,7 @@ export function LabView({ onAfterRun }: LabViewProps) {
         idx === arr.length - 1 ? { ...ctx, valor: customText } : ctx,
       );
 
-      const res = await fetch('/api/gx/v1/tasks', {
+      const res = await authFetch('/api/gx/v1/tasks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -72,8 +81,12 @@ export function LabView({ onAfterRun }: LabViewProps) {
         }),
       });
 
-      const data = (await res.json()) as GxResponsePayload;
-      setResponse(data);
+      const data = await res.json();
+      if (!data || !('estado_tarefa' in data)) {
+        setErrorBanner(data?.mensagem ?? 'Solicitação recusada pela API.');
+        return;
+      }
+      setResponse(data as GxResponsePayload);
       onAfterRun();
     } catch {
       setErrorBanner('Não foi possível conectar ao servidor local /api/gx/v1/tasks.');
@@ -87,18 +100,22 @@ export function LabView({ onAfterRun }: LabViewProps) {
     setApproving(true);
     setErrorBanner(null);
     try {
-      const res = await fetch(`/api/gx/v1/tasks/${response.tarefa_id}/approval`, {
+      // A identidade do aprovador é derivada EXCLUSIVAMENTE da sessão autenticada no servidor.
+      const res = await authFetch(`/api/gx/v1/tasks/${response.tarefa_id}/approval`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           aprovado,
-          aprovador_ref: approverRef.trim() || 'revisor_sintetico',
           justificativa:
             justification.trim() || (aprovado ? 'Aprovado no laboratório.' : 'Negado no laboratório.'),
         }),
       });
-      const data = (await res.json()) as GxResponsePayload;
-      setResponse(data);
+      const data = await res.json();
+      if (!res.ok) {
+        setErrorBanner(data?.mensagem ?? 'Decisão humana recusada pelo servidor.');
+        return;
+      }
+      setResponse(data as GxResponsePayload);
       onAfterRun();
     } catch {
       setErrorBanner('Falha ao enviar decisão humana ao núcleo.');
@@ -114,10 +131,19 @@ export function LabView({ onAfterRun }: LabViewProps) {
           Laboratório de validação sintética
         </h1>
         <p className="text-sm text-slate-600">
-          Envie cenários exclusivamente sintéticos pelo contrato <span className="font-mono text-xs">/api/gx/v1/tasks</span>{' '}
-          para inspecionar a máquina de estados, o bloqueio de política e a degradação segura.
+          Envie cenários exclusivamente sintéticos pelo contrato{' '}
+          <span className="font-mono text-xs">/api/gx/v1/tasks</span> para inspecionar a máquina de
+          estados, o bloqueio de política, a validação pré-ferramenta e a degradação segura.
         </p>
       </div>
+
+      {!canSubmit && (
+        <div className="rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+          Sua função atual (<span className="font-mono">{operator.funcao}</span>) não possui a
+          permissão <span className="font-mono">tasks:submit</span>. A execução de cenários está
+          desabilitada pelo servidor.
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 items-start">
         <div className="lg:col-span-5 space-y-4">
@@ -155,9 +181,9 @@ export function LabView({ onAfterRun }: LabViewProps) {
               </div>
               <button
                 type="button"
-                disabled={running}
+                disabled={running || !canSubmit}
                 onClick={handleRun}
-                className="inline-flex items-center justify-center gap-2 rounded-md bg-[#1E3A8A] px-4 py-2 text-sm font-medium text-white hover:bg-[#172D6B] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center justify-center gap-2 rounded-md bg-[#1E3A8A] px-4 py-2 text-sm font-medium text-white hover:bg-[#172D6B] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
               >
                 <Play className="h-4 w-4" aria-hidden="true" />
                 {running ? 'Executando...' : 'Executar validação'}
@@ -218,47 +244,49 @@ export function LabView({ onAfterRun }: LabViewProps) {
                       Pausa obrigatória: aprovação humana necessária (Classe B)
                     </p>
                     <p className="text-xs text-amber-800 leading-5">
-                      O modelo e o simulador de ferramenta permanecem bloqueados até que uma pessoa
-                      identificada aprove ou negue a execução.
+                      O modelo e o simulador de ferramenta permanecem bloqueados. A identidade do
+                      aprovador é extraída exclusivamente da sessão autenticada no servidor (
+                      <span className="font-mono">{operator.operador_id}</span> ·{' '}
+                      <span className="font-mono">{operator.funcao}</span>).
                     </p>
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <input
-                        type="text"
-                        value={approverRef}
-                        onChange={(e) => setApproverRef(e.target.value)}
-                        aria-label="Referência do aprovador"
-                        placeholder="Identificador do aprovador"
-                        className="rounded-md border border-amber-300 bg-white px-3 py-1.5 text-xs text-slate-900"
-                      />
-                      <input
-                        type="text"
-                        value={justification}
-                        onChange={(e) => setJustification(e.target.value)}
-                        aria-label="Justificativa"
-                        placeholder="Justificativa"
-                        className="rounded-md border border-amber-300 bg-white px-3 py-1.5 text-xs text-slate-900"
-                      />
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        disabled={approving}
-                        onClick={() => handleHumanDecision(true)}
-                        className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-60"
-                      >
-                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                        Aprovar operação
-                      </button>
-                      <button
-                        type="button"
-                        disabled={approving}
-                        onClick={() => handleHumanDecision(false)}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-red-300 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60"
-                      >
-                        <X className="h-3.5 w-3.5" aria-hidden="true" />
-                        Negar operação
-                      </button>
-                    </div>
+
+                    {!canApproveClassB ? (
+                      <p className="text-xs font-medium text-red-700">
+                        Sua função atual não possui permissão{' '}
+                        <span className="font-mono">tasks:approve_class_b</span>.
+                      </p>
+                    ) : (
+                      <>
+                        <input
+                          type="text"
+                          value={justification}
+                          onChange={(e) => setJustification(e.target.value)}
+                          aria-label="Justificativa"
+                          placeholder="Justificativa (3 a 240 caracteres)"
+                          className="w-full rounded-md border border-amber-300 bg-white px-3 py-1.5 text-xs text-slate-900"
+                        />
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={approving}
+                            onClick={() => handleHumanDecision(true)}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-60"
+                          >
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            Aprovar operação
+                          </button>
+                          <button
+                            type="button"
+                            disabled={approving}
+                            onClick={() => handleHumanDecision(false)}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-red-300 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60"
+                          >
+                            <X className="h-3.5 w-3.5" aria-hidden="true" />
+                            Negar operação
+                          </button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
 

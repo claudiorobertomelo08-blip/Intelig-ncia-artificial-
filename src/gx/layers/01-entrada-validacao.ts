@@ -1,6 +1,8 @@
 /**
  * Camada 01 — Entrada e validação da solicitação
- * Responsabilidade: validar forma, versão de contrato, limites de tamanho, prazo e chave de idempotência.
+ * Responsabilidade: validar forma, rejeitar campos inesperados, bloquear aprovação humana
+ * inline enviada pelo cliente, desativar controles de simulação fora de dev/validação,
+ * validar versão de contrato, limites de tamanho, prazo e chave de idempotência.
  */
 
 import {
@@ -28,7 +30,36 @@ const VALID_ENVS: ReadonlySet<string> = new Set([
   'producao',
 ]);
 
+const ALLOWED_REQUEST_KEYS: ReadonlySet<string> = new Set([
+  'versao_contrato',
+  'produto_id',
+  'ambiente',
+  'operacao_id',
+  'idempotencia_chave',
+  'usuario_ref',
+  'finalidade',
+  'modo',
+  'prazo_ms',
+  'correlation_id',
+  'contexto',
+  'simulacao',
+]);
+
+const ALLOWED_CONTEXT_ITEM_KEYS: ReadonlySet<string> = new Set(['campo', 'classe', 'valor']);
+
+const ALLOWED_SIMULATION_KEYS: ReadonlySet<string> = new Set([
+  'forcar_saida_invalida',
+  'forcar_falha_runtime',
+  'forcar_sem_fundamento',
+]);
+
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9._:-]{2,80}$/;
+
+export interface InputValidationOptions {
+  maxContextChars: number;
+  allowSimulationControls?: boolean;
+  allowedEnvironments?: ReadonlyArray<GxRequestPayload['ambiente']>;
+}
 
 export interface InputValidationResult {
   ok: boolean;
@@ -42,7 +73,7 @@ export function buildErrorDetail(codigo: GxErrorCode, mensagem: string): GxError
   const condutas: Record<GxErrorCode, string> = {
     nao_autorizado: 'Não repetir igual; não expor detalhe ao usuário final.',
     operacao_desconhecida: 'Conferir o catálogo da ficha do consumidor.',
-    contexto_invalido: 'Corrigir montagem, classificação ou tamanho do contexto.',
+    contexto_invalido: 'Corrigir montagem, classificação, campos ou tamanho do contexto.',
     versao_nao_suportada: 'Migrar para versão de contrato suportada.',
     limite_tecnico: 'Aguardar liberação técnica de concorrência; não é cota comercial.',
     indisponivel: 'Degradar graciosamente mantendo o produto consumidor operando.',
@@ -59,7 +90,35 @@ export function buildErrorDetail(codigo: GxErrorCode, mensagem: string): GxError
   };
 }
 
-export function validateIncomingRequest(raw: unknown, maxContextChars: number): InputValidationResult {
+function findUnexpectedKey(obj: Record<string, unknown>, allowed: ReadonlySet<string>): string | null {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      return key.slice(0, 40);
+    }
+  }
+  return null;
+}
+
+export function validateIncomingRequest(
+  raw: unknown,
+  optionsOrMaxChars: number | InputValidationOptions,
+): InputValidationResult {
+  const opts: InputValidationOptions =
+    typeof optionsOrMaxChars === 'number'
+      ? {
+          maxContextChars: optionsOrMaxChars,
+          allowSimulationControls: true,
+          allowedEnvironments: ['desenvolvimento', 'validacao_sintetica'],
+        }
+      : {
+          maxContextChars: optionsOrMaxChars.maxContextChars,
+          allowSimulationControls: optionsOrMaxChars.allowSimulationControls ?? false,
+          allowedEnvironments: optionsOrMaxChars.allowedEnvironments ?? [
+            'desenvolvimento',
+            'validacao_sintetica',
+          ],
+        };
+
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
       ok: false,
@@ -70,6 +129,33 @@ export function validateIncomingRequest(raw: unknown, maxContextChars: number): 
   }
 
   const input = raw as Record<string, unknown>;
+
+  // Proíbe expressamente aprovação humana enviada no corpo da submissão inicial
+  if ('aprovacao_humana' in input) {
+    return {
+      ok: false,
+      codigo_erro: 'nao_autorizado',
+      error: buildErrorDetail(
+        'nao_autorizado',
+        'Aprovação humana não pode ser enviada na submissão inicial; use o fluxo autenticado de aprovação.',
+      ),
+      resumo: 'Aprovação humana inline rejeitada.',
+    };
+  }
+
+  // Rejeita campos inesperados no objeto raiz
+  const unexpectedRoot = findUnexpectedKey(input, ALLOWED_REQUEST_KEYS);
+  if (unexpectedRoot) {
+    return {
+      ok: false,
+      codigo_erro: 'contexto_invalido',
+      error: buildErrorDetail(
+        'contexto_invalido',
+        `Campo inesperado não permitido no contrato: ${unexpectedRoot}.`,
+      ),
+      resumo: `Campo inesperado rejeitado (${unexpectedRoot}).`,
+    };
+  }
 
   if (typeof input.versao_contrato !== 'string' || input.versao_contrato.trim() === '') {
     return {
@@ -126,7 +212,24 @@ export function validateIncomingRequest(raw: unknown, maxContextChars: number): 
     };
   }
 
-  if (typeof input.finalidade !== 'string' || input.finalidade.trim().length < 3 || input.finalidade.length > 160) {
+  const allowedEnvs = opts.allowedEnvironments ?? ['desenvolvimento', 'validacao_sintetica'];
+  if (!allowedEnvs.includes(input.ambiente as GxRequestPayload['ambiente'])) {
+    return {
+      ok: false,
+      codigo_erro: 'nao_autorizado',
+      error: buildErrorDetail(
+        'nao_autorizado',
+        'Ambiente solicitado não é compatível com a configuração atual do servidor.',
+      ),
+      resumo: `Ambiente ${input.ambiente} negado pelo servidor.`,
+    };
+  }
+
+  if (
+    typeof input.finalidade !== 'string' ||
+    input.finalidade.trim().length < 3 ||
+    input.finalidade.length > 160
+  ) {
     return {
       ok: false,
       codigo_erro: 'contexto_invalido',
@@ -176,6 +279,19 @@ export function validateIncomingRequest(raw: unknown, maxContextChars: number): 
     }
 
     const record = item as Record<string, unknown>;
+    const unexpectedItemKey = findUnexpectedKey(record, ALLOWED_CONTEXT_ITEM_KEYS);
+    if (unexpectedItemKey) {
+      return {
+        ok: false,
+        codigo_erro: 'contexto_invalido',
+        error: buildErrorDetail(
+          'contexto_invalido',
+          `Campo inesperado no item de contexto: ${unexpectedItemKey}.`,
+        ),
+        resumo: `Campo inesperado em contexto (${unexpectedItemKey}).`,
+      };
+    }
+
     if (typeof record.campo !== 'string' || !SAFE_ID_PATTERN.test(record.campo)) {
       return {
         ok: false,
@@ -209,21 +325,26 @@ export function validateIncomingRequest(raw: unknown, maxContextChars: number): 
     });
   }
 
-  if (totalChars > maxContextChars) {
+  if (totalChars > opts.maxContextChars) {
     return {
       ok: false,
       codigo_erro: 'contexto_invalido',
       error: buildErrorDetail(
         'contexto_invalido',
-        `Contexto excede o orçamento máximo permitido (${totalChars} > ${maxContextChars} caracteres).`,
+        `Contexto excede o orçamento máximo permitido (${totalChars} > ${opts.maxContextChars} caracteres).`,
       ),
-      resumo: `Orçamento de contexto excedido (${totalChars}/${maxContextChars}).`,
+      resumo: `Orçamento de contexto excedido (${totalChars}/${opts.maxContextChars}).`,
     };
   }
 
   let prazoMs: number | undefined;
   if (input.prazo_ms !== undefined) {
-    if (typeof input.prazo_ms !== 'number' || !Number.isFinite(input.prazo_ms) || input.prazo_ms < 50 || input.prazo_ms > 60000) {
+    if (
+      typeof input.prazo_ms !== 'number' ||
+      !Number.isFinite(input.prazo_ms) ||
+      input.prazo_ms < 50 ||
+      input.prazo_ms > 60000
+    ) {
       return {
         ok: false,
         codigo_erro: 'prazo_excedido',
@@ -239,28 +360,40 @@ export function validateIncomingRequest(raw: unknown, maxContextChars: number): 
       ? input.correlation_id
       : undefined;
 
-  let aprovacaoHumana: GxRequestPayload['aprovacao_humana'];
-  if (input.aprovacao_humana && typeof input.aprovacao_humana === 'object' && !Array.isArray(input.aprovacao_humana)) {
-    const a = input.aprovacao_humana as Record<string, unknown>;
-    if (
-      typeof a.aprovado === 'boolean' &&
-      typeof a.aprovador_ref === 'string' &&
-      SAFE_ID_PATTERN.test(a.aprovador_ref) &&
-      typeof a.justificativa === 'string' &&
-      a.justificativa.trim().length >= 3 &&
-      a.justificativa.length <= 240
-    ) {
-      aprovacaoHumana = {
-        aprovado: a.aprovado,
-        aprovador_ref: a.aprovador_ref,
-        justificativa: a.justificativa.trim(),
+  let simulacao: GxRequestPayload['simulacao'];
+  if (input.simulacao !== undefined) {
+    if (!opts.allowSimulationControls) {
+      return {
+        ok: false,
+        codigo_erro: 'nao_autorizado',
+        error: buildErrorDetail(
+          'nao_autorizado',
+          'Parâmetros de simulação estão desativados neste ambiente do servidor.',
+        ),
+        resumo: 'Controles de simulação bloqueados.',
       };
     }
-  }
 
-  let simulacao: GxRequestPayload['simulacao'];
-  if (input.simulacao && typeof input.simulacao === 'object' && !Array.isArray(input.simulacao)) {
+    if (!input.simulacao || typeof input.simulacao !== 'object' || Array.isArray(input.simulacao)) {
+      return {
+        ok: false,
+        codigo_erro: 'contexto_invalido',
+        error: buildErrorDetail('contexto_invalido', 'Campo simulacao deve ser um objeto JSON.'),
+        resumo: 'Bloco simulacao inválido.',
+      };
+    }
+
     const s = input.simulacao as Record<string, unknown>;
+    const unexpectedSimKey = findUnexpectedKey(s, ALLOWED_SIMULATION_KEYS);
+    if (unexpectedSimKey) {
+      return {
+        ok: false,
+        codigo_erro: 'contexto_invalido',
+        error: buildErrorDetail('contexto_invalido', `Opção de simulação inesperada: ${unexpectedSimKey}.`),
+        resumo: `Opção de simulação inválida (${unexpectedSimKey}).`,
+      };
+    }
+
     simulacao = {
       forcar_saida_invalida: s.forcar_saida_invalida === true,
       forcar_falha_runtime: s.forcar_falha_runtime === true,
@@ -282,7 +415,6 @@ export function validateIncomingRequest(raw: unknown, maxContextChars: number): 
       prazo_ms: prazoMs,
       correlation_id: correlationId,
       contexto: sanitizedContext,
-      aprovacao_humana: aprovacaoHumana,
       simulacao,
     },
     resumo: `Contrato ${input.versao_contrato} válido (${sanitizedContext.length} campo(s), ${totalChars} chars).`,

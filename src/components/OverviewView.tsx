@@ -1,9 +1,10 @@
 import { ArrowRight } from 'lucide-react';
-import type { RuntimeStatusSummary } from '../gx/types/contracts.ts';
+import type { AuthenticatedOperator, RuntimeStatusSummary } from '../gx/types/contracts.ts';
 import type { NavSection } from './types.ts';
 
 interface OverviewViewProps {
   status: RuntimeStatusSummary | null;
+  operator: AuthenticatedOperator;
   loading: boolean;
   onNavigate: (section: NavSection) => void;
 }
@@ -13,8 +14,8 @@ const ARCHITECTURE_LAYERS = [
     numero: '01',
     nome: 'Entrada e validação',
     arquivo: '01-entrada-validacao.ts',
-    papel: 'Confere esquema, versão de contrato, limites de caracteres, prazo e identificadores.',
-    estado: 'Implementada',
+    papel: 'Allowlist estrita de chaves, versão de contrato, limites e rejeição de aprovação inline.',
+    estado: 'Endurecida',
   },
   {
     numero: '02',
@@ -27,7 +28,7 @@ const ARCHITECTURE_LAYERS = [
     numero: '03',
     nome: 'Política independente',
     arquivo: '03-politica-seguranca.ts',
-    papel: 'Aplica classes A/B/C, bloqueia segredos C4 e injection e executa o kill switch fora do modelo.',
+    papel: 'Aplica classes A/B/C, bloqueia segredos C4 e injection e executa kill switch fora do modelo.',
     estado: 'Ativa · nome pendente',
   },
   {
@@ -41,14 +42,14 @@ const ARCHITECTURE_LAYERS = [
     numero: '05',
     nome: 'Núcleo de orquestração',
     arquivo: '05-nucleo-orquestracao.ts',
-    papel: 'Máquina de estados explícita, idempotência, concorrência técnica e circuit breaker.',
-    estado: 'Implementada',
+    papel: 'Máquina de estados, trava atômica Classe B e validação de saída antes de ferramentas.',
+    estado: 'Endurecida',
   },
   {
     numero: '06',
     nome: 'Adaptador do runtime Ollama',
     arquivo: '06-adaptador-ollama.ts',
-    papel: 'Comunicação privada com allowlist anti-SSRF; nunca exposta ao navegador.',
+    papel: 'Bloqueio de redirecionamentos 3xx, anti-DNS rebinding, IPv4/IPv6 e limite de resposta.',
     estado: 'Aguardando runtime',
   },
   {
@@ -69,33 +70,33 @@ const ARCHITECTURE_LAYERS = [
     numero: '09',
     nome: 'Ferramentas controladas',
     arquivo: '09-ferramentas.ts',
-    papel: 'Registro delimitado; simulador Classe B exige aprovação humana identificável.',
+    papel: 'Exige ticket interno, vínculo consumidor/operação e argumentos tipados; saída não confiável.',
     estado: 'Apenas simulador',
   },
   {
     numero: '10',
     nome: 'Validação e auditoria',
     arquivo: '10-auditoria-validacao.ts',
-    papel: 'Descarta saída fora do esquema ou com segredo C4; registra trilha sanitizada em memória.',
+    papel: 'Executa antes de ferramentas; descarta saída inválida/C4 e grava trilha sanitizada.',
     estado: 'Em memória',
   },
 ];
 
-export function OverviewView({ status, loading, onNavigate }: OverviewViewProps) {
+export function OverviewView({ status, operator, loading, onNavigate }: OverviewViewProps) {
   return (
     <div className="space-y-10">
       <section className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between border-b border-slate-200 pb-8">
         <div className="max-w-2xl space-y-3">
           <p className="text-xs font-medium text-slate-500">
-            Grupo X Soluções Tecnológicas de Impacto · Missão 01 · Fundação Técnica
+            Grupo X Soluções Tecnológicas de Impacto · Missão 01 · Fundação Técnica endurecida
           </p>
           <h1 className="text-3xl font-semibold tracking-tight text-slate-900 text-balance">
             Base modular da inteligência própria GX-IA-EX
           </h1>
           <p className="text-sm leading-6 text-slate-600">
-            Incremento técnico executável com separação estrita em dez camadas, política independente
-            do modelo, degradação segura e ausência total de dependência da Gemini API em tempo de
-            execução. As tarefas reais de negócio continuam pendentes de decisão do fundador.
+            Incremento técnico executável com separação em dez camadas, autenticação e RBAC
+            centralizados na API, política independente do modelo, bloqueio SSRF/DNS rebinding e
+            ausência total de dependência de IA comercial externa em tempo de execução.
           </p>
         </div>
 
@@ -121,7 +122,7 @@ export function OverviewView({ status, loading, onNavigate }: OverviewViewProps)
       <section aria-label="Resumo operacional da fundação">
         <div className="grid grid-cols-1 gap-px bg-slate-200 border border-slate-200 rounded-lg overflow-hidden sm:grid-cols-2 lg:grid-cols-4">
           <div className="bg-white p-5 space-y-1">
-            <p className="text-xs text-slate-500">Modo de execução</p>
+            <p className="text-xs text-slate-500">Ambiente e modo</p>
             <p className="text-base font-semibold text-slate-900">
               {loading && !status
                 ? 'Consultando...'
@@ -129,23 +130,24 @@ export function OverviewView({ status, loading, onNavigate }: OverviewViewProps)
                   ? 'Ollama privado'
                   : 'Simulado local'}
             </p>
-            <p className="text-xs text-slate-500 font-mono tabular-nums">
-              {status?.versao_contrato ?? 'gx-v1-foundation'}
+            <p className="text-xs text-slate-500 font-mono">
+              {status?.ambiente_servidor ?? 'desenvolvimento'} ·{' '}
+              {status?.versao_fundacao ?? '0.1.1-missao-01-hardened'}
             </p>
           </div>
 
           <div className="bg-white p-5 space-y-1">
-            <p className="text-xs text-slate-500">Runtime e modelo de referência</p>
-            <p className="text-base font-semibold text-slate-900">Ollama · qwen3:8b</p>
-            <p className="text-xs text-slate-500">
-              {status?.ollama_acessivel
-                ? 'Runtime acessível localmente'
-                : 'Runtime não acessível neste ambiente'}
+            <p className="text-xs text-slate-500">Autenticação atual</p>
+            <p className="text-base font-semibold text-amber-700">
+              {status?.autenticacao_producao_homologada ? 'Homologada' : 'Dev efêmera'}
+            </p>
+            <p className="text-xs text-slate-500 font-mono truncate" title={operator.funcao}>
+              {operator.funcao}
             </p>
           </div>
 
           <div className="bg-white p-5 space-y-1">
-            <p className="text-xs text-slate-500">Kill switch e circuit breaker</p>
+            <p className="text-xs text-slate-500">Kill switch e disjuntor</p>
             <p
               className={`text-base font-semibold ${
                 status?.kill_switch.global || status?.circuit_breaker.estado === 'aberto'
@@ -168,7 +170,7 @@ export function OverviewView({ status, loading, onNavigate }: OverviewViewProps)
             <p className="text-xs text-slate-500">Restrições obrigatórias</p>
             <p className="text-base font-semibold text-slate-900">Sem persistência</p>
             <p className="text-xs text-slate-500">
-              Memória off · Monitoramento off · Sem Gemini
+              Memória off · Monitoramento off · Sem IA externa
             </p>
           </div>
         </div>
@@ -181,7 +183,8 @@ export function OverviewView({ status, loading, onNavigate }: OverviewViewProps)
               Separação obrigatória das dez camadas
             </h2>
             <p className="text-sm text-slate-600">
-              O runtime executa o modelo; a governança e a orquestração permanecem fora do modelo.
+              O runtime executa o modelo; governança, validação de saída e aprovação humana ocorrem
+              fora do modelo.
             </p>
           </div>
           <p className="text-xs text-slate-500 font-mono">src/gx/layers/</p>
@@ -254,26 +257,25 @@ export function OverviewView({ status, loading, onNavigate }: OverviewViewProps)
 
         <div className="rounded-lg border border-slate-200 bg-white p-6 space-y-3">
           <h3 className="text-base font-semibold text-slate-900">
-            Limites técnicos e fronteiras desta entrega
+            Fronteira de segurança e limites técnicos
           </h3>
           <dl className="divide-y divide-slate-100 text-sm">
+            <div className="py-3 flex justify-between gap-4">
+              <dt className="text-slate-500">Provedor de autenticação</dt>
+              <dd className="font-mono text-xs text-slate-900 text-right">
+                {status?.autenticacao_provedor ?? 'sessao_dev_efemera_local'}
+              </dd>
+            </div>
+            <div className="py-3 flex justify-between gap-4">
+              <dt className="text-slate-500">Simulação controlada</dt>
+              <dd className="text-slate-900 text-right">
+                {status?.simulacao_habilitada ? 'Habilitada em dev' : 'Bloqueada pelo servidor'}
+              </dd>
+            </div>
             <div className="py-3 flex justify-between gap-4">
               <dt className="text-slate-500">Orçamento de contexto</dt>
               <dd className="font-mono text-slate-900 tabular-nums">
                 {status?.limites_tecnicos.max_contexto_chars ?? 6000} caracteres
-              </dd>
-            </div>
-            <div className="py-3 flex justify-between gap-4">
-              <dt className="text-slate-500">Prazo padrão (interativo / assíncrono)</dt>
-              <dd className="font-mono text-slate-900 tabular-nums">
-                {status?.limites_tecnicos.timeout_interativo_ms ?? 8000}ms /{' '}
-                {status?.limites_tecnicos.timeout_assincrono_ms ?? 30000}ms
-              </dd>
-            </div>
-            <div className="py-3 flex justify-between gap-4">
-              <dt className="text-slate-500">Integração com produtos reais</dt>
-              <dd className="text-slate-900 font-medium text-right">
-                Nenhuma (ARKA EX apenas referência)
               </dd>
             </div>
             <div className="py-3 flex justify-between gap-4">

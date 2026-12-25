@@ -88,6 +88,50 @@ export type ExecutionMode = 'interativo' | 'assincrono';
 /** Modo do adaptador de runtime na Missão 01. */
 export type RuntimeAdapterMode = 'simulated' | 'ollama';
 
+/** Ambiente explícito do servidor (nunca escolhido livremente pelo cliente). */
+export type DeploymentEnv = 'desenvolvimento' | 'homologacao' | 'producao';
+
+/** Funções de operador para controle de acesso RBAC. */
+export type OperatorRole =
+  | 'observador'
+  | 'operador_validacao'
+  | 'aprovador_humano'
+  | 'administrador_governanca';
+
+/** Permissões granulares exigidas pelas rotas administrativas e operacionais. */
+export type OperatorPermission =
+  | 'status:read'
+  | 'tasks:read'
+  | 'tasks:submit'
+  | 'tasks:approve_class_b'
+  | 'audit:read'
+  | 'audit:clear'
+  | 'governance:kill_switch'
+  | 'governance:runtime_mode'
+  | 'governance:reset_cb'
+  | 'governance:self_check';
+
+/** Identidade autenticada pelo servidor (nunca construída a partir de campo livre do cliente). */
+export interface AuthenticatedOperator {
+  operador_id: string;
+  funcao: OperatorRole;
+  permissoes: OperatorPermission[];
+  metodo_autenticacao: 'sessao_dev_efemera' | 'provedor_externo';
+  autenticada_em: string;
+}
+
+/** Ticket interno emitido exclusivamente pelo núcleo após aprovação válida e validação de saída. */
+export interface ToolAuthorizationTicket {
+  tarefa_id: string;
+  produto_id: string;
+  operacao_id: string;
+  ferramenta_id: string;
+  aprovado_por_operador_id: string | null;
+  aprovado_por_funcao: OperatorRole | null;
+  metodo_autenticacao: AuthenticatedOperator['metodo_autenticacao'] | null;
+  emitido_em: string;
+}
+
 /** Estados do circuit breaker (cap. 12). */
 export type CircuitBreakerState = 'fechado' | 'aberto' | 'meio_aberto';
 
@@ -230,7 +274,10 @@ export interface AuditEvent {
     | 'saida_validada'
     | 'aprovacao_humana'
     | 'kill_switch_alterado'
-    | 'runtime_degradado';
+    | 'runtime_degradado'
+    | 'autenticacao_operador'
+    | 'decisao_administrativa'
+    | 'auditoria_limpa';
   produto_id: string;
   ambiente: string;
   operacao_id: string;
@@ -262,6 +309,10 @@ export interface GxTaskSnapshot {
 export interface RuntimeStatusSummary {
   versao_fundacao: string;
   versao_contrato: ContractVersion;
+  ambiente_servidor: DeploymentEnv;
+  simulacao_habilitada: boolean;
+  autenticacao_provedor: string;
+  autenticacao_producao_homologada: boolean;
   runtime_modo: RuntimeAdapterMode;
   runtime_pilar: 'Ollama';
   modelo_referencia: 'qwen3:8b';

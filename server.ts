@@ -1,34 +1,84 @@
 /**
- * GX-IA-EX — Servidor local da Fundação Técnica (Missão 01)
+ * GX-IA-EX — Servidor local da Fundação Técnica (Missão 01 — Endurecido)
  *
  * Interface central versionada: /api/gx/v1/*
+ * - Autenticação e autorização centralizadas em todas as rotas operacionais e administrativas.
+ * - Negação por padrão (fail-closed) fora de sessão válida.
  * - Não expõe o endpoint do Ollama diretamente (RN-GX-160).
  * - Não utiliza chaves de API comerciais externas de IA (RN-GX-161).
  * - Não persiste dados em banco nem ativa monitoramento contínuo.
- * - Mantém todas as validações e políticas no backend, fora do navegador.
+ * - Mantém todas as validações, identidade e políticas no backend, fora do navegador.
  */
 
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import dotenv from 'dotenv';
 
+import { assertStartupPolicy } from './src/gx/config/env.ts';
 import { GxEngine } from './src/gx/runtime.ts';
-import type { RuntimeAdapterMode } from './src/gx/types/contracts.ts';
+import {
+  LocalDevSessionAuthProvider,
+  ROLE_PERMISSIONS,
+  operatorHasPermission,
+  validateRequestHostAndOrigin,
+} from './src/gx/security/operator-auth.ts';
+import type {
+  AuthenticatedOperator,
+  OperatorPermission,
+  OperatorRole,
+  RuntimeAdapterMode,
+} from './src/gx/types/contracts.ts';
 
 dotenv.config();
+
+declare global {
+  namespace Express {
+    interface Request {
+      gxOperator?: AuthenticatedOperator;
+    }
+  }
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number.parseInt(process.env.PORT ?? '3000', 10) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
 const app = express();
 const engine = new GxEngine();
 
-// Confiança em proxy reverso do ambiente sem permitir bypass de validação
+// Fail-closed antes de abrir listener de rede
+assertStartupPolicy(engine.serverConfig, engine.authProvider.homologadoParaProducao);
+
+const PORT = engine.serverConfig.port;
+
+const VALID_ROLES = new Set<string>(Object.keys(ROLE_PERMISSIONS));
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): string[] {
+  return Object.keys(obj).filter((k) => !allowed.has(k));
+}
+
+function shouldAllowManagedPreviewBind(): boolean {
+  if (process.env.GX_BIND_HOST && process.env.GX_BIND_HOST.trim().length > 0) return false;
+  if (engine.serverConfig.ambiente !== 'desenvolvimento') return false;
+  const appUrl = (process.env.APP_URL ?? '').trim();
+  if (!appUrl || appUrl.includes('MY_APP_URL')) return false;
+  try {
+    const host = new URL(appUrl).hostname.toLowerCase();
+    return host !== 'localhost' && host !== '127.0.0.1' && host !== '::1';
+  } catch {
+    return false;
+  }
+}
+
+// Confiança controlada em proxy reverso do ambiente
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 
@@ -40,19 +90,290 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-GX-Boundary', 'missao-01-hardened');
   next();
 });
 
 // Bloqueio explícito contra tentativa de contornar o núcleo para alcançar Ollama
-app.all(['/ollama', '/ollama/*', '/api/generate', '/api/chat', '/api/tags'], (_req: Request, res: Response) => {
-  res.status(403).json({
-    codigo: 'nao_autorizado',
-    mensagem: 'Acesso direto ao runtime Ollama é proibido (RN-GX-160). Utilize apenas /api/gx/v1/*.',
+app.all(
+  ['/ollama', '/ollama/*', '/api/generate', '/api/chat', '/api/tags'],
+  (_req: Request, res: Response) => {
+    res.status(403).json({
+      codigo: 'nao_autorizado',
+      mensagem:
+        'Acesso direto ao runtime Ollama é proibido (RN-GX-160). Utilize apenas /api/gx/v1/*.',
+    });
+  },
+);
+
+// Rate limit leve em memória (janela deslizante de 60s) para /api/gx/v1/*
+const rateBuckets = new Map<string, number[]>();
+const RATE_WINDOW_MS = 60_000;
+
+function checkRateLimit(req: Request, res: Response, next: NextFunction): void {
+  const ip = (req.ip || req.socket.remoteAddress || 'local').slice(0, 64);
+  const now = Date.now();
+  const hits = (rateBuckets.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (hits.length >= engine.serverConfig.rateLimitPerMinute) {
+    res.setHeader('Retry-After', '60');
+    res.status(429).json({
+      codigo: 'limite_tecnico',
+      mensagem: 'Limite técnico de requisições por minuto atingido nesta instância.',
+    });
+    return;
+  }
+  hits.push(now);
+  rateBuckets.set(ip, hits);
+  if (rateBuckets.size > 256) {
+    const oldestKey = rateBuckets.keys().next().value;
+    if (typeof oldestKey === 'string') rateBuckets.delete(oldestKey);
+  }
+  next();
+}
+
+// Validação de Host e Origin para todas as rotas /api/gx/v1/*
+function checkHostAndOrigin(req: Request, res: Response, next: NextFunction): void {
+  const verdict = validateRequestHostAndOrigin({
+    method: req.method,
+    hostHeader: typeof req.headers.host === 'string' ? req.headers.host : undefined,
+    forwardedHostHeader:
+      typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host']
+        : undefined,
+    originHeader: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+    refererHeader: typeof req.headers.referer === 'string' ? req.headers.referer : undefined,
+    allowedHosts: engine.serverConfig.allowedHosts,
+  });
+
+  if (!verdict.ok) {
+    engine.audit.record({
+      correlation_id: 'sec_boundary',
+      tarefa_id: 'sec_host_origin',
+      evento: 'autenticacao_operador',
+      produto_id: 'governanca_interna',
+      ambiente: engine.serverConfig.ambiente,
+      operacao_id: `${req.method} ${req.path}`,
+      motivo_codigo: 'host_ou_origem_bloqueada',
+      detalhes: {
+        motivo: verdict.motivo.slice(0, 120),
+      },
+    });
+    res.status(403).json({
+      codigo: 'nao_autorizado',
+      mensagem: 'Requisição bloqueada pela política de Host/Origin.',
+    });
+    return;
+  }
+  next();
+}
+
+// Middleware central de autenticação e autorização (negação por padrão)
+function requirePermission(permission: OperatorPermission) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const authHeader =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+    const auth = engine.authProvider.authenticate(authHeader);
+
+    if (!auth.ok || !auth.operator) {
+      engine.audit.record({
+        correlation_id: 'auth_guard',
+        tarefa_id: 'auth_negada',
+        evento: 'autenticacao_operador',
+        produto_id: 'governanca_interna',
+        ambiente: engine.serverConfig.ambiente,
+        operacao_id: `${req.method} ${req.path}`,
+        motivo_codigo: auth.statusCode === 503 ? 'provedor_nao_configurado' : 'nao_autenticado',
+        detalhes: {
+          permissao_exigida: permission,
+          status_http: auth.statusCode,
+        },
+      });
+      res.status(auth.statusCode).json({
+        codigo: auth.statusCode === 503 ? 'indisponivel' : 'nao_autorizado',
+        mensagem: auth.motivo,
+      });
+      return;
+    }
+
+    if (!operatorHasPermission(auth.operator, permission)) {
+      engine.audit.record({
+        correlation_id: 'auth_guard',
+        tarefa_id: 'auth_permissao_negada',
+        evento: 'autenticacao_operador',
+        produto_id: 'governanca_interna',
+        ambiente: engine.serverConfig.ambiente,
+        operacao_id: `${req.method} ${req.path}`,
+        motivo_codigo: 'permissao_negada',
+        detalhes: {
+          operador_id: auth.operator.operador_id,
+          funcao: auth.operator.funcao,
+          permissao_exigida: permission,
+        },
+      });
+      res.status(403).json({
+        codigo: 'nao_autorizado',
+        mensagem: `Permissão insuficiente para esta operação (${permission}).`,
+      });
+      return;
+    }
+
+    req.gxOperator = auth.operator;
+    next();
+  };
+}
+
+app.use('/api/gx/v1', checkHostAndOrigin, checkRateLimit);
+
+// Endpoint público mínimo de disponibilidade (sem dados sensíveis internos)
+app.get('/api/gx/v1/health', (_req: Request, res: Response) => {
+  const isDevSessionProvider = engine.authProvider instanceof LocalDevSessionAuthProvider;
+  res.json({
+    ok: true,
+    ambiente: engine.serverConfig.ambiente,
+    autenticacao_provedor: engine.authProvider.nome,
+    auth_dev_bootstrap_enabled:
+      engine.serverConfig.ambiente === 'desenvolvimento' && isDevSessionProvider,
+    requires_dev_secret: isDevSessionProvider
+      ? engine.authProvider.isConfiguredWithEnvToken()
+      : false,
+    producao_homologada: engine.authProvider.homologadoParaProducao,
+    simulacao_habilitada: engine.serverConfig.simulationControlsEnabled,
   });
 });
 
-// Estado técnico consolidado da fundação (sob demanda, sem polling automático)
-app.get('/api/gx/v1/status', async (_req: Request, res: Response) => {
+// Emissão de sessão efêmera EXCLUSIVA de desenvolvimento (403 fora de desenvolvimento)
+app.post('/api/gx/v1/auth/local-session', (req: Request, res: Response) => {
+  if (
+    engine.serverConfig.ambiente !== 'desenvolvimento' ||
+    !(engine.authProvider instanceof LocalDevSessionAuthProvider)
+  ) {
+    res.status(403).json({
+      codigo: 'nao_autorizado',
+      mensagem: 'Emissão de sessão local efêmera é proibida neste ambiente.',
+    });
+    return;
+  }
+
+  if (!isPlainObject(req.body)) {
+    res.status(400).json({ codigo: 'contexto_invalido', mensagem: 'Corpo JSON inválido.' });
+    return;
+  }
+
+  const unexpected = hasOnlyKeys(req.body, new Set(['operador_id', 'funcao', 'dev_token']));
+  if (unexpected.length > 0) {
+    res.status(400).json({
+      codigo: 'contexto_invalido',
+      mensagem: `Campos não permitidos: ${unexpected.slice(0, 5).join(', ')}.`,
+    });
+    return;
+  }
+
+  const operadorId = req.body.operador_id;
+  const funcao = req.body.funcao;
+  const devToken = req.body.dev_token;
+
+  if (typeof operadorId !== 'string' || typeof funcao !== 'string' || !VALID_ROLES.has(funcao)) {
+    res.status(400).json({
+      codigo: 'contexto_invalido',
+      mensagem: 'Informe operador_id válido e funcao reconhecida.',
+    });
+    return;
+  }
+
+  if (devToken !== undefined && typeof devToken !== 'string') {
+    res.status(400).json({
+      codigo: 'contexto_invalido',
+      mensagem: 'Campo dev_token deve ser texto.',
+    });
+    return;
+  }
+
+  const issued = engine.authProvider.issueSession({
+    operadorId,
+    funcao: funcao as OperatorRole,
+    suppliedSecret: devToken,
+  });
+
+  if (!issued.ok) {
+    engine.audit.record({
+      correlation_id: 'auth_session',
+      tarefa_id: 'auth_emissao_negada',
+      evento: 'autenticacao_operador',
+      produto_id: 'governanca_interna',
+      ambiente: engine.serverConfig.ambiente,
+      operacao_id: 'emitir_sessao_dev',
+      motivo_codigo: issued.statusCode === 401 ? 'credencial_bootstrap_invalida' : 'recusada',
+      detalhes: {
+        funcao_solicitada: funcao,
+        status_http: issued.statusCode,
+      },
+    });
+    res.status(issued.statusCode).json({
+      codigo: 'nao_autorizado',
+      mensagem: issued.motivo,
+    });
+    return;
+  }
+
+  engine.audit.record({
+    correlation_id: 'auth_session',
+    tarefa_id: 'auth_emissao_ok',
+    evento: 'autenticacao_operador',
+    produto_id: 'governanca_interna',
+    ambiente: engine.serverConfig.ambiente,
+    operacao_id: 'emitir_sessao_dev',
+    motivo_codigo: 'sessao_dev_emitida',
+    detalhes: {
+      operador_id: issued.operator.operador_id,
+      funcao: issued.operator.funcao,
+      metodo: issued.operator.metodo_autenticacao,
+    },
+  });
+
+  res.status(201).json({
+    token: issued.token,
+    expira_em: issued.expira_em,
+    operador: issued.operator,
+    aviso: 'Sessão efêmera exclusiva de desenvolvimento em memória. Não é autenticação de produção.',
+  });
+});
+
+app.get('/api/gx/v1/auth/me', requirePermission('status:read'), (req: Request, res: Response) => {
+  res.json({
+    operador: req.gxOperator,
+    autenticacao_provedor: engine.authProvider.nome,
+    producao_homologada: engine.authProvider.homologadoParaProducao,
+  });
+});
+
+app.post('/api/gx/v1/auth/logout', (req: Request, res: Response) => {
+  const authHeader =
+    typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+  const auth = engine.authProvider.authenticate(authHeader);
+  let revoked = false;
+  if (engine.authProvider instanceof LocalDevSessionAuthProvider) {
+    revoked = engine.authProvider.revokeToken(authHeader);
+  }
+  if (auth.ok && auth.operator) {
+    engine.audit.record({
+      correlation_id: 'auth_session',
+      tarefa_id: 'auth_logout',
+      evento: 'autenticacao_operador',
+      produto_id: 'governanca_interna',
+      ambiente: engine.serverConfig.ambiente,
+      operacao_id: 'encerrar_sessao_dev',
+      motivo_codigo: revoked ? 'sessao_revogada' : 'logout_solicitado',
+      detalhes: {
+        operador_id: auth.operator.operador_id,
+        funcao: auth.operator.funcao,
+      },
+    });
+  }
+  res.json({ ok: true, revogada: revoked });
+});
+
+// Estado técnico consolidado da fundação (autenticado, sob demanda)
+app.get('/api/gx/v1/status', requirePermission('status:read'), async (_req: Request, res: Response) => {
   try {
     const summary = await engine.getStatusSummary();
     res.json(summary);
@@ -65,7 +386,7 @@ app.get('/api/gx/v1/status', async (_req: Request, res: Response) => {
 });
 
 // Submissão de tarefa sintética através das 10 camadas governadas
-app.post('/api/gx/v1/tasks', async (req: Request, res: Response) => {
+app.post('/api/gx/v1/tasks', requirePermission('tasks:submit'), async (req: Request, res: Response) => {
   try {
     const result = await engine.orchestrator.submit(req.body);
     const statusCode =
@@ -89,64 +410,115 @@ app.post('/api/gx/v1/tasks', async (req: Request, res: Response) => {
   }
 });
 
-// Listagem em memória de tarefas da sessão atual (especialmente pausadas Classe B)
-app.get('/api/gx/v1/tasks', (_req: Request, res: Response) => {
+// Listagem em memória de tarefas da sessão atual
+app.get('/api/gx/v1/tasks', requirePermission('tasks:read'), (_req: Request, res: Response) => {
   res.json({
     memoria_persistente: false,
     tarefas: engine.orchestrator.listTasks(40),
   });
 });
 
-// Aprovação ou negação humana explícita para tarefas pausadas em AguardandoAprovacao (Classe B)
-app.post('/api/gx/v1/tasks/:taskId/approval', async (req: Request, res: Response) => {
-  const taskId = req.params.taskId;
-  if (!/^gx_[a-f0-9]{10}$/.test(taskId)) {
+// Aprovação ou negação humana explícita Classe B (identidade derivada EXCLUSIVAMENTE do operador autenticado)
+app.post(
+  '/api/gx/v1/tasks/:taskId/approval',
+  requirePermission('tasks:approve_class_b'),
+  async (req: Request, res: Response) => {
+    const taskId = req.params.taskId;
+    if (!/^gx_[a-f0-9]{10}$/.test(taskId)) {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: 'Identificador de tarefa inválido.',
+      });
+      return;
+    }
+
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ codigo: 'contexto_invalido', mensagem: 'Corpo JSON inválido.' });
+      return;
+    }
+
+    // Rejeita explicitamente aprovador_ref ou qualquer campo inesperado vindo do cliente
+    const unexpected = hasOnlyKeys(req.body, new Set(['aprovado', 'justificativa']));
+    if (unexpected.length > 0) {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem:
+          'A aprovação aceita somente aprovado e justificativa; a identidade do aprovador é derivada da sessão autenticada.',
+      });
+      return;
+    }
+
+    if (
+      typeof req.body.aprovado !== 'boolean' ||
+      typeof req.body.justificativa !== 'string' ||
+      req.body.justificativa.trim().length < 3 ||
+      req.body.justificativa.length > 240
+    ) {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: 'Informe aprovado (boolean) e justificativa entre 3 e 240 caracteres.',
+      });
+      return;
+    }
+
+    const operator = req.gxOperator;
+    if (!operator) {
+      res.status(401).json({
+        codigo: 'nao_autorizado',
+        mensagem: 'Operador autenticado não encontrado na requisição.',
+      });
+      return;
+    }
+
+    const outcome = await engine.orchestrator.resolveHumanApproval(taskId, operator, {
+      aprovado: req.body.aprovado,
+      justificativa: req.body.justificativa.trim(),
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.statusCode).json({
+        codigo: outcome.codigo,
+        mensagem: outcome.mensagem,
+      });
+      return;
+    }
+
+    res.status(outcome.statusCode).json(outcome.response);
+  },
+);
+
+// Auditoria sanitizada em memória (parâmetros estritos)
+app.get('/api/gx/v1/audit', requirePermission('audit:read'), (req: Request, res: Response) => {
+  const queryKeys = Object.keys(req.query);
+  const invalidKeys = queryKeys.filter((k) => k !== 'limit');
+  if (invalidKeys.length > 0) {
     res.status(400).json({
       codigo: 'contexto_invalido',
-      mensagem: 'Identificador de tarefa inválido.',
+      mensagem: 'Parâmetros de consulta não permitidos.',
     });
     return;
   }
 
-  const body = req.body as Record<string, unknown> | undefined;
-  if (
-    !body ||
-    typeof body.aprovado !== 'boolean' ||
-    typeof body.aprovador_ref !== 'string' ||
-    body.aprovador_ref.trim().length < 2 ||
-    body.aprovador_ref.length > 60 ||
-    typeof body.justificativa !== 'string' ||
-    body.justificativa.trim().length < 3 ||
-    body.justificativa.length > 240
-  ) {
-    res.status(400).json({
-      codigo: 'contexto_invalido',
-      mensagem: 'Informe aprovado (boolean), aprovador_ref e justificativa válida.',
-    });
-    return;
+  let limit = 80;
+  if (req.query.limit !== undefined) {
+    if (typeof req.query.limit !== 'string' || !/^\d{1,3}$/.test(req.query.limit)) {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: 'Parâmetro limit deve ser inteiro entre 1 e 200.',
+      });
+      return;
+    }
+    const parsed = Number.parseInt(req.query.limit, 10);
+    if (parsed < 1 || parsed > 200) {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: 'Parâmetro limit deve estar entre 1 e 200.',
+      });
+      return;
+    }
+    limit = parsed;
   }
 
-  const updated = await engine.orchestrator.resolveHumanApproval(taskId, {
-    aprovado: body.aprovado,
-    aprovador_ref: body.aprovador_ref.trim(),
-    justificativa: body.justificativa.trim(),
-  });
-
-  if (!updated) {
-    res.status(404).json({
-      codigo: 'operacao_desconhecida',
-      mensagem: 'Tarefa não encontrada ou não está pendente de aprovação humana.',
-    });
-    return;
-  }
-
-  res.json(updated);
-});
-
-// Auditoria sanitizada em memória (sem segredos C4 nem prompts integrais)
-app.get('/api/gx/v1/audit', (req: Request, res: Response) => {
-  const limitRaw = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 80;
-  const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, limitRaw)) : 80;
   res.json({
     memoria_persistente: false,
     total_sessao: engine.audit.getTotalRecorded(),
@@ -154,70 +526,227 @@ app.get('/api/gx/v1/audit', (req: Request, res: Response) => {
   });
 });
 
-app.delete('/api/gx/v1/audit', (_req: Request, res: Response) => {
+// Limpeza de auditoria com meta-registro obrigatório da ação administrativa
+app.delete('/api/gx/v1/audit', requirePermission('audit:clear'), (req: Request, res: Response) => {
+  const removedBeforeClear = engine.audit.list(engine.audit.getCapacity()).length;
   engine.audit.clear();
-  res.json({ ok: true, eventos_restantes: 0 });
+  engine.audit.record({
+    correlation_id: 'gov_audit_clear',
+    tarefa_id: 'gov_audit_clear',
+    evento: 'auditoria_limpa',
+    produto_id: 'governanca_interna',
+    ambiente: engine.serverConfig.ambiente,
+    operacao_id: 'limpar_auditoria_sessao',
+    motivo_codigo: 'limpeza_administrativa_registrada',
+    detalhes: {
+      operador_id: req.gxOperator?.operador_id ?? 'desconhecido',
+      funcao: req.gxOperator?.funcao ?? 'desconhecida',
+      eventos_descartados: removedBeforeClear,
+    },
+  });
+  res.json({ ok: true, eventos_restantes: 1, meta_registro: true });
 });
 
 // Controle explícito de kill switch (global, por consumidor ou por operação)
-app.post('/api/gx/v1/governance/kill-switch', (req: Request, res: Response) => {
-  const body = req.body as Record<string, unknown> | undefined;
-  if (!body || typeof body !== 'object') {
-    res.status(400).json({ codigo: 'contexto_invalido', mensagem: 'Corpo JSON inválido.' });
-    return;
-  }
+app.post(
+  '/api/gx/v1/governance/kill-switch',
+  requirePermission('governance:kill_switch'),
+  (req: Request, res: Response) => {
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ codigo: 'contexto_invalido', mensagem: 'Corpo JSON inválido.' });
+      return;
+    }
 
-  const updated = engine.policy.updateKillSwitch({
-    global: typeof body.global === 'boolean' ? body.global : undefined,
-    consumidores: Array.isArray(body.consumidores) ? body.consumidores.map(String) : undefined,
-    operacoes: Array.isArray(body.operacoes) ? body.operacoes.map(String) : undefined,
-    motivo: typeof body.motivo === 'string' ? body.motivo : undefined,
-  });
+    const unexpected = hasOnlyKeys(
+      req.body,
+      new Set(['global', 'consumidores', 'operacoes', 'motivo']),
+    );
+    if (unexpected.length > 0) {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: `Campos não permitidos: ${unexpected.slice(0, 5).join(', ')}.`,
+      });
+      return;
+    }
 
-  engine.audit.record({
-    correlation_id: 'gov_manual',
-    tarefa_id: 'gov_kill_switch',
-    evento: 'kill_switch_alterado',
-    produto_id: 'governanca_interna',
-    ambiente: 'validacao_sintetica',
-    operacao_id: 'atualizar_kill_switch',
-    motivo_codigo: updated.global ? 'ativado' : 'atualizado',
-    detalhes: {
-      global: updated.global,
-      consumidores_bloqueados: updated.consumidores.length,
-      operacoes_bloqueadas: updated.operacoes.length,
-      motivo: updated.motivo,
-    },
-  });
+    if (req.body.global !== undefined && typeof req.body.global !== 'boolean') {
+      res.status(400).json({ codigo: 'contexto_invalido', mensagem: 'Campo global inválido.' });
+      return;
+    }
+    if (
+      req.body.consumidores !== undefined &&
+      (!Array.isArray(req.body.consumidores) ||
+        req.body.consumidores.length > 32 ||
+        req.body.consumidores.some((c) => typeof c !== 'string' || c.length > 64))
+    ) {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: 'Campo consumidores deve ser lista de textos (máx. 32).',
+      });
+      return;
+    }
+    if (
+      req.body.operacoes !== undefined &&
+      (!Array.isArray(req.body.operacoes) ||
+        req.body.operacoes.length > 32 ||
+        req.body.operacoes.some((o) => typeof o !== 'string' || o.length > 64))
+    ) {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: 'Campo operacoes deve ser lista de textos (máx. 32).',
+      });
+      return;
+    }
+    if (
+      req.body.motivo !== undefined &&
+      (typeof req.body.motivo !== 'string' || req.body.motivo.length > 180)
+    ) {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: 'Campo motivo deve ter no máximo 180 caracteres.',
+      });
+      return;
+    }
 
-  res.json(updated);
-});
+    const updated = engine.policy.updateKillSwitch({
+      global: req.body.global as boolean | undefined,
+      consumidores: req.body.consumidores as string[] | undefined,
+      operacoes: req.body.operacoes as string[] | undefined,
+      motivo: req.body.motivo as string | undefined,
+    });
+
+    engine.audit.record({
+      correlation_id: 'gov_manual',
+      tarefa_id: 'gov_kill_switch',
+      evento: 'kill_switch_alterado',
+      produto_id: 'governanca_interna',
+      ambiente: engine.serverConfig.ambiente,
+      operacao_id: 'atualizar_kill_switch',
+      motivo_codigo: updated.global ? 'ativado' : 'atualizado',
+      detalhes: {
+        operador_id: req.gxOperator?.operador_id ?? 'desconhecido',
+        funcao: req.gxOperator?.funcao ?? 'desconhecida',
+        global: updated.global,
+        consumidores_bloqueados: updated.consumidores.length,
+        operacoes_bloqueadas: updated.operacoes.length,
+        motivo: updated.motivo,
+      },
+    });
+
+    res.json(updated);
+  },
+);
 
 // Alternância controlada entre modo simulado local e tentativa de Ollama privado
-app.post('/api/gx/v1/governance/runtime-mode', async (req: Request, res: Response) => {
-  const body = req.body as Record<string, unknown> | undefined;
-  const mode = body?.mode;
-  if (mode !== 'simulated' && mode !== 'ollama') {
-    res.status(400).json({
-      codigo: 'contexto_invalido',
-      mensagem: 'Modo inválido. Valores aceitos: "simulated" ou "ollama".',
+app.post(
+  '/api/gx/v1/governance/runtime-mode',
+  requirePermission('governance:runtime_mode'),
+  async (req: Request, res: Response) => {
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ codigo: 'contexto_invalido', mensagem: 'Corpo JSON inválido.' });
+      return;
+    }
+    const unexpected = hasOnlyKeys(req.body, new Set(['mode']));
+    if (unexpected.length > 0) {
+      res.status(400).json({ codigo: 'contexto_invalido', mensagem: 'Campo inesperado.' });
+      return;
+    }
+    const mode = req.body.mode;
+    if (mode !== 'simulated' && mode !== 'ollama') {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: 'Modo inválido. Valores aceitos: "simulated" ou "ollama".',
+      });
+      return;
+    }
+    if (mode === 'simulated' && !engine.serverConfig.simulationControlsEnabled) {
+      res.status(403).json({
+        codigo: 'nao_autorizado',
+        mensagem: 'Modo simulado está desabilitado pela política de ambiente do servidor.',
+      });
+      return;
+    }
+    engine.setRuntimeMode(mode as RuntimeAdapterMode);
+    engine.audit.record({
+      correlation_id: 'gov_manual',
+      tarefa_id: 'gov_runtime_mode',
+      evento: 'decisao_administrativa',
+      produto_id: 'governanca_interna',
+      ambiente: engine.serverConfig.ambiente,
+      operacao_id: 'alterar_runtime_mode',
+      motivo_codigo: mode,
+      detalhes: {
+        operador_id: req.gxOperator?.operador_id ?? 'desconhecido',
+        funcao: req.gxOperator?.funcao ?? 'desconhecida',
+        novo_modo: mode,
+      },
     });
-    return;
-  }
-  engine.setRuntimeMode(mode as RuntimeAdapterMode);
-  res.json(await engine.getStatusSummary());
-});
+    res.json(await engine.getStatusSummary());
+  },
+);
 
 // Reinicialização manual do circuit breaker após teste de degradação
-app.post('/api/gx/v1/governance/reset-circuit-breaker', async (_req: Request, res: Response) => {
-  engine.orchestrator.resetCircuitBreaker();
-  res.json(await engine.getStatusSummary());
-});
+app.post(
+  '/api/gx/v1/governance/reset-circuit-breaker',
+  requirePermission('governance:reset_cb'),
+  async (req: Request, res: Response) => {
+    if (req.body !== undefined && isPlainObject(req.body) && Object.keys(req.body).length > 0) {
+      res.status(400).json({
+        codigo: 'contexto_invalido',
+        mensagem: 'Esta operação não aceita parâmetros no corpo JSON.',
+      });
+      return;
+    }
+    engine.orchestrator.resetCircuitBreaker();
+    engine.audit.record({
+      correlation_id: 'gov_manual',
+      tarefa_id: 'gov_reset_cb',
+      evento: 'decisao_administrativa',
+      produto_id: 'governanca_interna',
+      ambiente: engine.serverConfig.ambiente,
+      operacao_id: 'reset_circuit_breaker',
+      motivo_codigo: 'reiniciado',
+      detalhes: {
+        operador_id: req.gxOperator?.operador_id ?? 'desconhecido',
+        funcao: req.gxOperator?.funcao ?? 'desconhecida',
+      },
+    });
+    res.json(await engine.getStatusSummary());
+  },
+);
 
-// Execução isolada de auto-verificação dos 12 controles centrais da Missão 01
-app.post('/api/gx/v1/self-check', async (_req: Request, res: Response) => {
-  const report = await engine.runSelfCheck();
-  res.json(report);
+// Execução isolada de auto-verificação dos 14 controles centrais da Missão 01
+app.post(
+  '/api/gx/v1/self-check',
+  requirePermission('governance:self_check'),
+  async (req: Request, res: Response) => {
+    const report = await engine.runSelfCheck();
+    engine.audit.record({
+      correlation_id: 'gov_self_check',
+      tarefa_id: 'gov_self_check',
+      evento: 'decisao_administrativa',
+      produto_id: 'governanca_interna',
+      ambiente: engine.serverConfig.ambiente,
+      operacao_id: 'executar_self_check',
+      motivo_codigo: report.reprovados === 0 ? 'ok' : 'falha_verificacao',
+      detalhes: {
+        operador_id: req.gxOperator?.operador_id ?? 'desconhecido',
+        funcao: req.gxOperator?.funcao ?? 'desconhecida',
+        total: report.total,
+        aprovados: report.aprovados,
+        reprovados: report.reprovados,
+      },
+    });
+    res.json(report);
+  },
+);
+
+// Qualquer outra rota /api/* retorna 404 JSON explícito
+app.all('/api/*', (_req: Request, res: Response) => {
+  res.status(404).json({
+    codigo: 'operacao_desconhecida',
+    mensagem: 'Rota de API não encontrada.',
+  });
 });
 
 // Tratamento de JSON malformado
@@ -229,8 +758,34 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     });
     return;
   }
+  if (err && typeof err === 'object' && 'type' in err && err.type === 'entity.too.large') {
+    res.status(413).json({
+      codigo: 'limite_tecnico',
+      mensagem: 'Corpo JSON excedeu o limite técnico de 64 KB.',
+    });
+    return;
+  }
   next(err);
 });
+
+let httpServer: http.Server | null = null;
+
+function registerShutdownHandlers(server: http.Server): void {
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`GX-IA-EX encerrando graciosamente (${signal})...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => {
+      process.exit(1);
+    }, 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
 
 async function startServer() {
   if (!isProd) {
@@ -250,12 +805,29 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`GX-IA-EX Fundação Técnica (Missão 01) ativa em http://localhost:${PORT}`);
+  const managedPreviewBind = shouldAllowManagedPreviewBind();
+  const bindHost = managedPreviewBind ? '0.0.0.0' : engine.serverConfig.bindHost;
+
+  httpServer = app.listen(PORT, bindHost, () => {
+    console.log(
+      `GX-IA-EX Fundação Técnica (${engine.serverConfig.ambiente}) ativa em http://${bindHost}:${PORT}`,
+    );
+    if (managedPreviewBind) {
+      console.log(
+        'AVISO: Bind 0.0.0.0 aplicado somente para preview de desenvolvimento gerenciado (Host/Origin + Bearer ativos).',
+      );
+    }
+    if (!engine.authProvider.homologadoParaProducao) {
+      console.log(
+        `AVISO: Provedor de autenticação atual = ${engine.authProvider.nome} (NÃO homologado para produção).`,
+      );
+    }
   });
+
+  registerShutdownHandlers(httpServer);
 }
 
 startServer().catch((err) => {
-  console.error('Falha ao iniciar servidor GX-IA-EX:', err);
+  console.error('Falha ao iniciar servidor GX-IA-EX:', err instanceof Error ? err.message : err);
   process.exit(1);
 });

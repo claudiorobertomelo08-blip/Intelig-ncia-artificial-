@@ -1,18 +1,22 @@
 /**
- * Camada 05 — Núcleo de orquestração
+ * Camada 05 — Núcleo de orquestração (endurecido na Missão 01)
  *
- * Responsabilidades (cap. 04 e cap. 12):
- * - Controlar a máquina de estados explícita e impedir transições ilegais por construção.
- * - Aplicar idempotência (rejeitar reuso da mesma chave com payload diferente).
- * - Aplicar limite técnico de concorrência (não é cota comercial — RN-GX-32).
- * - Manter circuit breaker e degradação segura quando o runtime estiver indisponível.
- * - Garantir que indisponibilidade da IA retorne resposta tipada sem derrubar o consumidor.
+ * Garantias centrais:
+ * - Máquina de estados explícita: transições ilegais são impossíveis por construção.
+ * - Aprovação humana Classe B vinculada a operador autenticado (nunca a campo livre).
+ * - Trava atômica contra aprovação duplicada ou aprovação de tarefa já finalizada.
+ * - Camada 10 (validação de saída) executa ESTRITAMENTE ANTES da Camada 09 (ferramentas).
+ * - Nenhum resultado não validado ou "sem_fundamento" aciona ferramentas.
+ * - Idempotência em memória, limite técnico de concorrência (RN-GX-32) e circuit breaker.
  */
 
 import crypto from 'node:crypto';
 import {
   ALLOWED_STATE_TRANSITIONS,
+  TERMINAL_TASK_STATES,
+  type AuthenticatedOperator,
   type CircuitBreakerState,
+  type ConsumerFiche,
   type DataClass,
   type GxErrorCode,
   type GxRequestPayload,
@@ -24,6 +28,7 @@ import {
   type RuntimeAdapterMode,
   type StateTransitionRecord,
   type TaskState,
+  type ToolAuthorizationTicket,
 } from '../types/contracts.ts';
 import { buildErrorDetail, validateIncomingRequest } from './01-entrada-validacao.ts';
 import {
@@ -31,12 +36,13 @@ import {
   SYNTHETIC_OPERATION_CATALOG,
   authorizeRequest,
 } from './02-identidade-autorizacao.ts';
-import { IndependentPolicyEngine } from './03-politica-seguranca.ts';
+import { IndependentPolicyEngine, redactSecrets } from './03-politica-seguranca.ts';
 import { INSTRUCTIONS_VERSION, assembleMinimalContext } from './04-contexto-minimo.ts';
 import type { ModelProvider } from './07-modelo-qwen.ts';
 import { IsolatedMemoryBoundary } from './08-memoria-conhecimento.ts';
 import { ControlledToolRegistry } from './09-ferramentas.ts';
 import { SanitizedAuditLog, validateModelOutput } from './10-auditoria-validacao.ts';
+import { operatorHasPermission } from '../security/operator-auth.ts';
 
 export class IllegalStateTransitionError extends Error {
   constructor(from: TaskState, to: TaskState) {
@@ -80,10 +86,13 @@ export class TaskStateMachine {
 interface PendingTaskRecord {
   snapshot: GxTaskSnapshot;
   request: GxRequestPayload;
+  consumer: ConsumerFiche;
   operation: OperationSpec;
   machine: TaskStateMachine;
   trace: LayerTraceEntry[];
   payloadHash: string;
+  approvalProcessed: boolean;
+  approvedOperator: AuthenticatedOperator | null;
 }
 
 interface IdempotencyRecord {
@@ -98,7 +107,13 @@ export interface OrchestratorConfig {
   asyncTimeoutMs: number;
   circuitBreakerFailureThreshold: number;
   circuitBreakerCooldownMs: number;
+  allowSimulationControls: boolean;
+  allowedEnvironments: ReadonlyArray<GxRequestPayload['ambiente']>;
 }
+
+export type ApprovalResolutionResult =
+  | { ok: true; statusCode: 200; response: GxResponsePayload }
+  | { ok: false; statusCode: 403 | 404 | 409; codigo: GxErrorCode; mensagem: string };
 
 function hashPayload(input: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(input ?? {})).digest('hex');
@@ -165,12 +180,16 @@ export class GxOrchestrator {
       asyncTimeoutMs: deps.config?.asyncTimeoutMs ?? 30000,
       circuitBreakerFailureThreshold: deps.config?.circuitBreakerFailureThreshold ?? 2,
       circuitBreakerCooldownMs: deps.config?.circuitBreakerCooldownMs ?? 15000,
+      allowSimulationControls: deps.config?.allowSimulationControls ?? true,
+      allowedEnvironments: deps.config?.allowedEnvironments ?? [
+        'desenvolvimento',
+        'validacao_sintetica',
+      ],
     };
   }
 
   setProvider(provider: ModelProvider): void {
     this.provider = provider;
-    // Ao trocar explicitamente de provedor, zera o estado do disjuntor para novo teste limpo
     this.consecutiveFailures = 0;
     this.circuitOpenedUntil = null;
   }
@@ -218,13 +237,13 @@ export class GxOrchestrator {
     return Array.from(this.tasks.values())
       .map((item) => item.snapshot)
       .reverse()
-      .slice(0, limit);
+      .slice(0, Math.max(1, Math.min(100, limit)));
   }
 
   countPendingApprovals(): number {
     let count = 0;
     for (const entry of this.tasks.values()) {
-      if (entry.snapshot.pendente_aprovacao) {
+      if (entry.snapshot.pendente_aprovacao && !entry.approvalProcessed) {
         count += 1;
       }
     }
@@ -290,7 +309,8 @@ export class GxOrchestrator {
         ? (rawInput as Record<string, unknown>)
         : {};
     const correlationId =
-      typeof rawObj.correlation_id === 'string' && /^[a-zA-Z0-9._:-]{2,80}$/.test(rawObj.correlation_id)
+      typeof rawObj.correlation_id === 'string' &&
+      /^[a-zA-Z0-9._:-]{2,80}$/.test(rawObj.correlation_id)
         ? rawObj.correlation_id
         : `cor_${crypto.randomBytes(5).toString('hex')}`;
     const meta = extractClassesAndFieldNames(rawInput);
@@ -298,11 +318,14 @@ export class GxOrchestrator {
     const machine = new TaskStateMachine();
     const trace: LayerTraceEntry[] = [];
 
-    // Transição inicial para Validando
-    machine.transition('Validando', '01-Entrada', 'Iniciando validação de contrato e forma.');
+    machine.transition('Validando', '01-Entrada', 'Iniciando validação estrita de contrato e forma.');
 
     const t1Start = Date.now();
-    const validation = validateIncomingRequest(rawInput, this.config.maxContextChars);
+    const validation = validateIncomingRequest(rawInput, {
+      maxContextChars: this.config.maxContextChars,
+      allowSimulationControls: this.config.allowSimulationControls,
+      allowedEnvironments: this.config.allowedEnvironments,
+    });
     trace.push({
       camada_num: 1,
       camada: 'Entrada e validação',
@@ -315,9 +338,12 @@ export class GxOrchestrator {
       correlation_id: correlationId,
       tarefa_id: taskId,
       evento: 'solicitacao_recebida',
-      produto_id: typeof rawObj.produto_id === 'string' ? rawObj.produto_id.slice(0, 60) : 'desconhecido',
-      ambiente: typeof rawObj.ambiente === 'string' ? rawObj.ambiente.slice(0, 40) : 'desconhecido',
-      operacao_id: typeof rawObj.operacao_id === 'string' ? rawObj.operacao_id.slice(0, 60) : 'desconhecida',
+      produto_id:
+        typeof rawObj.produto_id === 'string' ? rawObj.produto_id.slice(0, 60) : 'desconhecido',
+      ambiente:
+        typeof rawObj.ambiente === 'string' ? rawObj.ambiente.slice(0, 40) : 'desconhecido',
+      operacao_id:
+        typeof rawObj.operacao_id === 'string' ? rawObj.operacao_id.slice(0, 60) : 'desconhecida',
       classes_de_dado: meta.classes,
       campos_autorizados_nomes: meta.fieldNames,
       duracao_ms: Date.now() - t1Start,
@@ -356,7 +382,11 @@ export class GxOrchestrator {
     const existing = this.idempotencyCache.get(idempKey);
     if (existing) {
       if (existing.payloadHash !== payloadHash) {
-        machine.transition('Recusada', '05-Orquestração', 'Chave de idempotência reutilizada com payload divergente.');
+        machine.transition(
+          'Recusada',
+          '05-Orquestração',
+          'Chave de idempotência reutilizada com payload divergente.',
+        );
         return this.buildFailureResponse({
           status: 'recusada',
           taskState: machine.state,
@@ -375,7 +405,7 @@ export class GxOrchestrator {
       };
     }
 
-    // Camada 02 — Identidade e autorização
+    // Camada 02 — Identidade e autorização do consumidor
     const t2Start = Date.now();
     const auth = authorizeRequest(request, SYNTHETIC_CONSUMER_FICHES, SYNTHETIC_OPERATION_CATALOG);
     trace.push({
@@ -403,7 +433,7 @@ export class GxOrchestrator {
       },
     });
 
-    if (!auth.ok || !auth.operation) {
+    if (!auth.ok || !auth.operation || !auth.consumer) {
       const code = auth.codigo_erro ?? 'nao_autorizado';
       machine.transition('Recusada', '02-Autorização', auth.resumo);
       const response = this.buildFailureResponse({
@@ -417,14 +447,30 @@ export class GxOrchestrator {
         transicoes: machine.history,
         trilha: trace,
       });
-      this.storeTaskSnapshot(taskId, correlationId, request, 'C', machine, response, false);
+      this.storeTaskSnapshot(
+        taskId,
+        correlationId,
+        request,
+        auth.consumer ?? SYNTHETIC_CONSUMER_FICHES[0],
+        auth.operation ?? SYNTHETIC_OPERATION_CATALOG[0],
+        machine,
+        response,
+        false,
+        true,
+        null,
+      );
       return response;
     }
 
+    const consumer = auth.consumer;
     const operation = auth.operation;
 
     // Camada 03 — Política de segurança independente do modelo
-    machine.transition('AguardandoPolitica', '03-Política', 'Avaliando regras independentes, segredos C4 e kill switch.');
+    machine.transition(
+      'AguardandoPolitica',
+      '03-Política',
+      'Avaliando regras independentes, segredos C4 e kill switch.',
+    );
     const t3Start = Date.now();
     const decision = this.policy.evaluate(request, operation);
     trace.push({
@@ -475,18 +521,34 @@ export class GxOrchestrator {
         transicoes: machine.history,
         trilha: trace,
       });
-      this.storeTaskSnapshot(taskId, correlationId, request, operation.classe_acao, machine, response, false);
+      this.storeTaskSnapshot(
+        taskId,
+        correlationId,
+        request,
+        consumer,
+        operation,
+        machine,
+        response,
+        false,
+        true,
+        null,
+      );
       return response;
     }
 
     if (decision.decisao === 'exigir_aprovacao_humana') {
-      machine.transition('AguardandoAprovacao', '03-Política', 'Operação Classe B pausada aguardando decisão humana.');
+      machine.transition(
+        'AguardandoAprovacao',
+        '03-Política',
+        'Operação Classe B pausada aguardando aprovação humana autenticada.',
+      );
       const response: GxResponsePayload = {
         estado: 'aguardando_aprovacao',
         estado_tarefa: machine.state,
         motivo_codigo: 'aguardando_aprovacao_humana',
         resultado: {
-          mensagem: 'Tarefa pausada pela política independente. Exige aprovação humana identificável antes da execução.',
+          mensagem:
+            'Tarefa pausada pela política independente. Exige aprovação humana autenticada antes da execução.',
           ferramenta_vinculada: operation.ferramenta_vinculada ?? null,
         },
         rotulo_origem: null,
@@ -524,11 +586,15 @@ export class GxOrchestrator {
       this.tasks.set(taskId, {
         snapshot,
         request,
+        consumer,
         operation,
         machine,
         trace,
         payloadHash,
+        approvalProcessed: false,
+        approvedOperator: null,
       });
+      this.trimTaskBuffer();
       return response;
     }
 
@@ -536,27 +602,75 @@ export class GxOrchestrator {
       taskId,
       correlationId,
       request,
+      consumer,
       operation,
       machine,
       trace,
       startedAt,
       payloadHash,
       idempKey,
+      approvedOperator: null,
     });
   }
 
+  /**
+   * Resolução autenticada de aprovação humana Classe B.
+   * - Exige objeto AuthenticatedOperator verificado pelo servidor (nunca campo livre).
+   * - Exige permissão explícita "tasks:approve_class_b".
+   * - Bloqueia aprovação duplicada ou de tarefa em estado final (trava síncrona antes de await).
+   */
   async resolveHumanApproval(
     taskId: string,
-    decision: { aprovado: boolean; aprovador_ref: string; justificativa: string },
-  ): Promise<GxResponsePayload | null> {
-    const entry = this.tasks.get(taskId);
-    if (!entry || !entry.snapshot.pendente_aprovacao) {
-      return null;
+    operator: AuthenticatedOperator,
+    decision: { aprovado: boolean; justificativa: string },
+  ): Promise<ApprovalResolutionResult> {
+    if (!operatorHasPermission(operator, 'tasks:approve_class_b')) {
+      return {
+        ok: false,
+        statusCode: 403,
+        codigo: 'nao_autorizado',
+        mensagem: 'Operador autenticado não possui permissão tasks:approve_class_b.',
+      };
     }
 
-    const startedAt = Date.now();
+    const entry = this.tasks.get(taskId);
+    if (!entry) {
+      return {
+        ok: false,
+        statusCode: 404,
+        codigo: 'operacao_desconhecida',
+        mensagem: 'Tarefa não encontrada.',
+      };
+    }
+
+    // Trava atômica síncrona: impede aprovação dupla ou reabertura de tarefa encerrada
+    if (
+      entry.approvalProcessed ||
+      !entry.snapshot.pendente_aprovacao ||
+      TERMINAL_TASK_STATES.has(entry.snapshot.estado_tarefa) ||
+      entry.snapshot.estado_tarefa !== 'AguardandoAprovacao'
+    ) {
+      return {
+        ok: false,
+        statusCode: 409,
+        codigo: 'nao_autorizado',
+        mensagem: 'Tarefa não está pendente de aprovação ou já recebeu decisão anterior.',
+      };
+    }
+
+    entry.approvalProcessed = true;
     entry.snapshot.pendente_aprovacao = false;
-    entry.request.aprovacao_humana = decision;
+
+    const startedAt = Date.now();
+    const safeJustificativa = redactSecrets(decision.justificativa.trim().slice(0, 240));
+
+    // A identidade registrada provém EXCLUSIVAMENTE do operador autenticado pelo servidor
+    entry.request.aprovacao_humana = {
+      aprovado: decision.aprovado,
+      aprovador_ref: operator.operador_id,
+      justificativa: safeJustificativa,
+    };
+    entry.approvedOperator = operator;
 
     this.audit.record({
       correlation_id: entry.snapshot.correlation_id,
@@ -565,22 +679,29 @@ export class GxOrchestrator {
       produto_id: entry.request.produto_id,
       ambiente: entry.request.ambiente,
       operacao_id: entry.request.operacao_id,
-      motivo_codigo: decision.aprovado ? 'aprovado_por_humano' : 'negado_por_humano',
+      motivo_codigo: decision.aprovado ? 'aprovado_por_operador_autenticado' : 'negado_por_operador_autenticado',
       classes_de_dado: entry.request.contexto.map((c) => c.classe),
       campos_autorizados_nomes: entry.request.contexto.map((c) => c.campo),
       detalhes: {
         aprovado: decision.aprovado,
-        aprovador_ref: decision.aprovador_ref.slice(0, 60),
+        operador_id: operator.operador_id,
+        funcao: operator.funcao,
+        metodo_autenticacao: operator.metodo_autenticacao,
+        justificativa: safeJustificativa,
       },
     });
 
     if (!decision.aprovado) {
-      entry.machine.transition('Recusada', '03-Política', `Negada pelo revisor humano (${decision.aprovador_ref}).`);
+      entry.machine.transition(
+        'Recusada',
+        '03-Política',
+        `Negada por operador autenticado (${operator.operador_id}).`,
+      );
       entry.trace.push({
         camada_num: 3,
-        camada: 'Aprovação humana',
+        camada: 'Aprovação humana autenticada',
         decisao: 'negar',
-        resumo: `Decisão humana: negada por ${decision.aprovador_ref}.`,
+        resumo: `Negada por ${operator.operador_id} (${operator.funcao}).`,
         duracao_ms: Date.now() - startedAt,
       });
       const response = this.buildFailureResponse({
@@ -597,49 +718,69 @@ export class GxOrchestrator {
       entry.snapshot.estado_tarefa = entry.machine.state;
       entry.snapshot.atualizada_em = new Date().toISOString();
       entry.snapshot.resposta = response;
-      return response;
+      return { ok: true, statusCode: 200, response };
     }
 
     entry.trace.push({
       camada_num: 3,
-      camada: 'Aprovação humana',
+      camada: 'Aprovação humana autenticada',
       decisao: 'permitir',
-      resumo: `Decisão humana: aprovada por ${decision.aprovador_ref}.`,
+      resumo: `Aprovada por ${operator.operador_id} (${operator.funcao}).`,
       duracao_ms: Date.now() - startedAt,
     });
 
     const idempKey = `${entry.request.produto_id}::${entry.request.idempotencia_chave}`;
-    return this.executeApprovedTask({
+    const response = await this.executeApprovedTask({
       taskId,
       correlationId: entry.snapshot.correlation_id,
       request: entry.request,
+      consumer: entry.consumer,
       operation: entry.operation,
       machine: entry.machine,
       trace: entry.trace,
       startedAt,
       payloadHash: entry.payloadHash,
       idempKey,
+      approvedOperator: operator,
     });
+    return { ok: true, statusCode: 200, response };
   }
 
   private async executeApprovedTask(args: {
     taskId: string;
     correlationId: string;
     request: GxRequestPayload;
+    consumer: ConsumerFiche;
     operation: OperationSpec;
     machine: TaskStateMachine;
     trace: LayerTraceEntry[];
     startedAt: number;
     payloadHash: string;
     idempKey: string;
+    approvedOperator: AuthenticatedOperator | null;
   }): Promise<GxResponsePayload> {
-    const { taskId, correlationId, request, operation, machine, trace, startedAt, payloadHash, idempKey } = args;
+    const {
+      taskId,
+      correlationId,
+      request,
+      consumer,
+      operation,
+      machine,
+      trace,
+      startedAt,
+      payloadHash,
+      idempKey,
+      approvedOperator,
+    } = args;
     const metaClasses = request.contexto.map((c) => c.classe);
     const metaFields = request.contexto.map((c) => c.campo);
 
-    machine.transition('NaFila', '05-Orquestração', 'Autorizada pela política; verificando fila e concorrência.');
+    machine.transition(
+      'NaFila',
+      '05-Orquestração',
+      'Autorizada pela política; verificando fila e concorrência.',
+    );
 
-    // Verifica limite técnico de concorrência (RN-GX-32)
     if (this.activeExecutions >= this.config.maxConcurrency) {
       machine.transition('Falhou', '05-Orquestração', 'Limite técnico de concorrência atingido.');
       trace.push({
@@ -660,14 +801,28 @@ export class GxOrchestrator {
         transicoes: machine.history,
         trilha: trace,
       });
-      this.storeTaskSnapshot(taskId, correlationId, request, operation.classe_acao, machine, response, false);
+      this.storeTaskSnapshot(
+        taskId,
+        correlationId,
+        request,
+        consumer,
+        operation,
+        machine,
+        response,
+        false,
+        true,
+        approvedOperator,
+      );
       return response;
     }
 
-    // Verifica circuit breaker (degradação segura)
     const cb = this.getCircuitBreakerStatus();
     if (cb.estado === 'aberto') {
-      machine.transition('Falhou', '05-Orquestração', 'Circuit breaker aberto; degradação segura acionada.');
+      machine.transition(
+        'Falhou',
+        '05-Orquestração',
+        'Circuit breaker aberto; degradação segura acionada.',
+      );
       trace.push({
         camada_num: 5,
         camada: 'Núcleo de orquestração',
@@ -699,7 +854,18 @@ export class GxOrchestrator {
         transicoes: machine.history,
         trilha: trace,
       });
-      this.storeTaskSnapshot(taskId, correlationId, request, operation.classe_acao, machine, response, false);
+      this.storeTaskSnapshot(
+        taskId,
+        correlationId,
+        request,
+        consumer,
+        operation,
+        machine,
+        response,
+        false,
+        true,
+        approvedOperator,
+      );
       return response;
     }
 
@@ -731,13 +897,24 @@ export class GxOrchestrator {
           transicoes: machine.history,
           trilha: trace,
         });
-        this.storeTaskSnapshot(taskId, correlationId, request, operation.classe_acao, machine, response, false);
+        this.storeTaskSnapshot(
+          taskId,
+          correlationId,
+          request,
+          consumer,
+          operation,
+          machine,
+          response,
+          false,
+          true,
+          approvedOperator,
+        );
         return response;
       }
 
       const context = assembledRes.assembled;
 
-      // Camada 08 — Fronteira de memória/conhecimento (desativada na Missão 01)
+      // Camada 08 — Memória e conhecimento (desativada na Missão 01)
       const t8Start = Date.now();
       await this.memory.queryAuthorizedKnowledge(request.produto_id, request.operacao_id);
       trace.push({
@@ -751,7 +928,9 @@ export class GxOrchestrator {
       // Camada 06/07 — Runtime Ollama / Modelo Qwen 3:8B (ou simulado)
       const timeoutMs =
         request.prazo_ms ??
-        (request.modo === 'interativo' ? this.config.interactiveTimeoutMs : this.config.asyncTimeoutMs);
+        (request.modo === 'interativo'
+          ? this.config.interactiveTimeoutMs
+          : this.config.asyncTimeoutMs);
 
       const t6Start = Date.now();
       const modelOut = await this.provider.invoke({
@@ -803,52 +982,36 @@ export class GxOrchestrator {
           contextChars: context.caracteres_totais,
           tokensIn: context.tokens_entrada_estimados,
         });
-        this.storeTaskSnapshot(taskId, correlationId, request, operation.classe_acao, machine, response, false);
+        this.storeTaskSnapshot(
+          taskId,
+          correlationId,
+          request,
+          consumer,
+          operation,
+          machine,
+          response,
+          false,
+          true,
+          approvedOperator,
+        );
         return response;
       }
 
       this.recordRuntimeSuccess();
 
-      // Camada 09 — Ferramenta controlada (se a operação exigir simulador vinculado)
-      let toolNote: Record<string, unknown> | null = null;
-      if (operation.ferramenta_vinculada) {
-        machine.transition('AguardandoFerramenta', '09-Ferramentas', `Acionando ${operation.ferramenta_vinculada}.`);
-        const t9Start = Date.now();
-        const toolRes = await this.tools.execute(operation.ferramenta_vinculada, request);
-        trace.push({
-          camada_num: 9,
-          camada: 'Ferramentas controladas',
-          decisao: toolRes.ok ? 'executar' : 'negar',
-          resumo: toolRes.motivo,
-          duracao_ms: Date.now() - t9Start,
-        });
-        if (!toolRes.ok) {
-          machine.transition('Falhou', '09-Ferramentas', toolRes.motivo);
-          const response = this.buildFailureResponse({
-            status: 'recusada',
-            taskState: machine.state,
-            code: 'nao_autorizado',
-            message: toolRes.motivo,
-            taskId,
-            correlationId,
-            startedAt,
-            transicoes: machine.history,
-            trilha: trace,
-          });
-          this.storeTaskSnapshot(taskId, correlationId, request, operation.classe_acao, machine, response, false);
-          return response;
-        }
-        toolNote = toolRes.resultado_como_dado;
-        machine.transition('Executando', '09-Ferramentas', 'Resultado da ferramenta reentrou como dado não confiável.');
-      }
-
-      // Camada 10 — Validação de saída
-      machine.transition('ValidandoSaida', '10-Validação/Auditoria', 'Validando esquema, incerteza e ausência de segredos.');
+      // CAMADA 10 ANTES DA CAMADA 09:
+      // Saída do modelo DEVE passar por validação de estrutura, conteúdo e segredos C4
+      // ANTES que qualquer ferramenta possa ser acionada.
+      machine.transition(
+        'ValidandoSaida',
+        '10-Validação/Auditoria',
+        'Validando esquema, incerteza e ausência de segredos antes de qualquer ferramenta.',
+      );
       const t10Start = Date.now();
       const validatedOut = validateModelOutput(modelOut.rawPayload);
       trace.push({
         camada_num: 10,
-        camada: 'Validação e auditoria',
+        camada: 'Validação de saída (pré-ferramenta)',
         decisao: validatedOut.ok ? 'registrar' : 'negar',
         resumo: validatedOut.motivo,
         duracao_ms: Date.now() - t10Start,
@@ -869,7 +1032,7 @@ export class GxOrchestrator {
           classes_de_dado: metaClasses,
           campos_autorizados_nomes: metaFields,
           duracao_ms: Date.now() - t10Start,
-          detalhes: { aprovada: false },
+          detalhes: { aprovada: false, ferramenta_impedida: Boolean(operation.ferramenta_vinculada) },
         });
         const response = this.buildFailureResponse({
           status: 'erro',
@@ -884,15 +1047,108 @@ export class GxOrchestrator {
           contextChars: context.caracteres_totais,
           tokensIn: modelOut.tokens_entrada,
         });
-        this.storeTaskSnapshot(taskId, correlationId, request, operation.classe_acao, machine, response, false);
+        this.storeTaskSnapshot(
+          taskId,
+          correlationId,
+          request,
+          consumer,
+          operation,
+          machine,
+          response,
+          false,
+          true,
+          approvedOperator,
+        );
         return response;
+      }
+
+      // Camada 09 — Ferramenta controlada (executada SOMENTE após saída validada e com fundamento)
+      let toolEnvelope: Record<string, unknown> | null = null;
+      if (operation.ferramenta_vinculada && !validatedOut.sem_fundamento && validatedOut.resultado) {
+        machine.transition(
+          'Executando',
+          '05-Orquestração',
+          'Saída validada; preparando ticket interno para ferramenta controlada.',
+        );
+        machine.transition(
+          'AguardandoFerramenta',
+          '09-Ferramentas',
+          `Acionando ${operation.ferramenta_vinculada} com argumentos validados.`,
+        );
+
+        const ticket: ToolAuthorizationTicket = {
+          tarefa_id: taskId,
+          produto_id: consumer.produto_id,
+          operacao_id: operation.operacao_id,
+          ferramenta_id: operation.ferramenta_vinculada,
+          aprovado_por_operador_id: approvedOperator?.operador_id ?? null,
+          aprovado_por_funcao: approvedOperator?.funcao ?? null,
+          metodo_autenticacao: approvedOperator?.metodo_autenticacao ?? null,
+          emitido_em: new Date().toISOString(),
+        };
+
+        const t9Start = Date.now();
+        const toolRes = await this.tools.execute({
+          ferramentaId: operation.ferramenta_vinculada,
+          consumer,
+          operation,
+          ticket,
+          argumentos: validatedOut.resultado,
+        });
+        trace.push({
+          camada_num: 9,
+          camada: 'Ferramentas controladas',
+          decisao: toolRes.ok ? 'executar' : 'negar',
+          resumo: toolRes.motivo,
+          duracao_ms: Date.now() - t9Start,
+        });
+
+        if (!toolRes.ok) {
+          machine.transition('Falhou', '09-Ferramentas', toolRes.motivo);
+          const response = this.buildFailureResponse({
+            status: 'recusada',
+            taskState: machine.state,
+            code: 'nao_autorizado',
+            message: toolRes.motivo,
+            taskId,
+            correlationId,
+            startedAt,
+            transicoes: machine.history,
+            trilha: trace,
+          });
+          this.storeTaskSnapshot(
+            taskId,
+            correlationId,
+            request,
+            consumer,
+            operation,
+            machine,
+            response,
+            false,
+            true,
+            approvedOperator,
+          );
+          return response;
+        }
+
+        toolEnvelope = toolRes.resultado_como_dado;
+        machine.transition(
+          'Executando',
+          '09-Ferramentas',
+          'Resultado da ferramenta reentrou como dado não confiável.',
+        );
+        machine.transition(
+          'ValidandoSaida',
+          '10-Validação/Auditoria',
+          'Revalidando envelope final antes da entrega.',
+        );
       }
 
       machine.transition('Concluida', '10-Validação/Auditoria', 'Resposta validada e rotulada para entrega.');
 
       const finalResult =
-        validatedOut.resultado && toolNote
-          ? { ...validatedOut.resultado, ferramenta_resultado_dado: toolNote }
+        validatedOut.resultado && toolEnvelope
+          ? { ...validatedOut.resultado, ferramenta_resultado_dado: toolEnvelope }
           : validatedOut.resultado;
 
       const status: ResponseStatus = validatedOut.sem_fundamento
@@ -945,11 +1201,23 @@ export class GxOrchestrator {
           aprovada: true,
           rotulo_origem: modelOut.rotulo_origem,
           sem_fundamento: validatedOut.sem_fundamento,
+          ferramenta_executada: Boolean(toolEnvelope),
         },
       });
 
       this.idempotencyCache.set(idempKey, { payloadHash, response });
-      this.storeTaskSnapshot(taskId, correlationId, request, operation.classe_acao, machine, response, false);
+      this.storeTaskSnapshot(
+        taskId,
+        correlationId,
+        request,
+        consumer,
+        operation,
+        machine,
+        response,
+        false,
+        true,
+        approvedOperator,
+      );
       return response;
     } finally {
       this.activeExecutions = Math.max(0, this.activeExecutions - 1);
@@ -960,10 +1228,13 @@ export class GxOrchestrator {
     taskId: string,
     correlationId: string,
     request: GxRequestPayload,
-    classeAcao: OperationSpec['classe_acao'],
+    consumer: ConsumerFiche,
+    operation: OperationSpec,
     machine: TaskStateMachine,
     response: GxResponsePayload,
     pendenteAprovacao: boolean,
+    approvalProcessed: boolean,
+    approvedOperator: AuthenticatedOperator | null,
   ): void {
     this.tasks.set(taskId, {
       snapshot: {
@@ -973,22 +1244,25 @@ export class GxOrchestrator {
         operacao_id: request.operacao_id,
         finalidade: request.finalidade,
         estado_tarefa: machine.state,
-        classe_acao: classeAcao,
+        classe_acao: operation.classe_acao,
         criada_em: new Date().toISOString(),
         atualizada_em: new Date().toISOString(),
         resposta: response,
         pendente_aprovacao: pendenteAprovacao,
       },
       request,
-      operation:
-        SYNTHETIC_OPERATION_CATALOG.find((o) => o.operacao_id === request.operacao_id) ??
-        SYNTHETIC_OPERATION_CATALOG[0],
+      consumer,
+      operation,
       machine,
       trace: response.trilha_camadas,
       payloadHash: '',
+      approvalProcessed,
+      approvedOperator,
     });
+    this.trimTaskBuffer();
+  }
 
-    // Mantém buffer em memória limitado (sem persistência)
+  private trimTaskBuffer(): void {
     if (this.tasks.size > 100) {
       const oldestKey = this.tasks.keys().next().value;
       if (typeof oldestKey === 'string') {

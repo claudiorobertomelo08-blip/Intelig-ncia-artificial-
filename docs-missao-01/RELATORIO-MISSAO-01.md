@@ -1,129 +1,70 @@
-# Relatório da Missão 01 — Fundação Técnica da GX-IA-EX
+# Relatório Consolidado da Missão 01 — Fundação Técnica (Endurecida)
 
 - **Data:** 25/12/2026
 - **Produto:** GX-IA-EX — Inteligência Própria
 - **Organização:** Grupo X Soluções Tecnológicas de Impacto
-- **Repositório oficial existente:** `https://github.com/claudiorobertomelo08-blip/GX-ia-ex-`
-- **Branch de referência oficial:** `main` (commit observado em leitura: `4bb4473`)
-- **Branch alvo para revisão manual:** `missao-01-fundacao-tecnica` (ainda **não criada** no GitHub)
-- **Escopo autorizado:** Missão 01 — Fundação Técnica (ambiente local/desenvolvimento, sem dados reais, sem gasto, sem integração com produtos reais, sem memória persistente, sem monitoramento contínuo).
+- **Versão da fundação:** `0.1.1-missao-01-hardened` (contrato `gx-v1-foundation`)
+- **Documentação oficial de referência (preservada intacta):** `https://github.com/claudiorobertomelo08-blip/GX-ia-ex-` (`main @ 4bb4473`)
+- **Repositório operacional de referência:** `https://github.com/claudiorobertomelo08-blip/Intelig-ncia-artificial-` (`main`)
+- **Escopo autorizado:** Missão 01 — Fundação Técnica endurecida após auditoria inicial. **Não iniciada a Missão 02**, sem publicação em produção, sem gasto, sem dados reais e sem conexão com produtos reais (incluindo ARKA EX).
 
-## 1. Situação da conexão ao repositório oficial
-- **Acesso de leitura:** confirmado via API pública do GitHub (`main @ 4bb4473`). Foram identificados `README.md` e os **20 arquivos** da pasta `docs/` (`00` a `18` + `registro-de-transferencia.md`).
-- **Vínculo Git no ambiente atual:** o diretório de trabalho do Google AI Studio **não é um repositório Git** (`fatal: not a git repository`) e não possui permissão de escrita/push para o repositório oficial.
-- **Limitação do Google AI Studio:** o painel integrado de GitHub do AI Studio serve para exportar/conectar o app a um repositório GitHub a partir do fluxo da plataforma, não garante importação direta in-place preservando automaticamente o histórico da branch `main` existente sem risco de duplicação ou sobrescrita. Seguindo a instrução do fundador, **nenhum novo repositório foi criado**, **nenhum commit/push/merge foi executado** e nenhuma sincronização foi simulada.
-- **Colisão de nomes verificada:** **nenhuma colisão**. A raiz da branch `main` contém apenas `README.md` e `docs/`. Todos os artefatos da Missão 01 ficam em diretórios/arquivos distintos (`src/`, `server.ts`, `tests/`, `docs-missao-01/`, etc.).
+---
 
-## 2. Documentos oficiais preservados integralmente (não alterados)
-Na branch `main @ 4bb4473`:
-- `README.md` (5768 B)
-- `docs/00-indice-estado-como-ler.md` (`sha:212a079`)
-- `docs/01-identidade-proposito-principios.md` (`sha:baa2508`)
-- `docs/02-capacidades-e-limites.md` (`sha:1f03fd9`)
-- `docs/03-arquitetura-geral-e-componentes.md` (`sha:b501bfe`)
-- `docs/04-nucleo-inteligencia-orquestracao.md` (`sha:a3bad0a`)
-- `docs/05-ollama-qwen-execucao-operacao.md` (`sha:7ded2ae`)
-- `docs/06-memoria-e-conhecimento.md` (`sha:eb277a4`)
-- `docs/07-ferramentas-e-tarefas.md` (`sha:cbaab69`)
-- `docs/08-politica-seguranca-governanca.md` (`sha:cb8812d`)
-- `docs/09-identidade-permissoes-isolamento.md` (`sha:98226d0`)
-- `docs/10-integracoes-interfaces-contratos.md` (`sha:0c95cf2`)
-- `docs/11-auditoria-observabilidade.md` (`sha:6075e66`)
-- `docs/12-falhas-e-recuperacao.md` (`sha:5eaaa27`)
-- `docs/13-operacao-manutencao-custos.md` (`sha:a81ccf1`)
-- `docs/14-testes-validacao-aceitacao.md` (`sha:8ba4fbb`)
-- `docs/15-riscos-pendencias-decisoes.md` (`sha:21b062b`)
-- `docs/16-preparacao-desenvolvimento.md` (`sha:65742d7`)
-- `docs/17-anexo-fontes-classificadas.md` (`sha:91e24ba`)
-- `docs/18-registro-decisoes-aprovadas-fundador-2026-12-25.md` (`sha:dcc0772`)
-- `docs/registro-de-transferencia.md` (`sha:e7eab57`)
+## 1. Classificação honesta dos resultados
 
-## 3. O que foi implementado (10 camadas + API + console técnico)
-1. `src/gx/types/contracts.ts` — Contratos tipados (`gx-v1-foundation`), classes de dado (`C0–C5`), classes de ação (`A/B/C`), máquina de estados explícita (`Recebida` até estados finais) e códigos de erro padronizados.
-2. `src/gx/layers/01-entrada-validacao.ts` — Validação de forma, versão de contrato, limites de caracteres, prazo e identificadores.
-3. `src/gx/layers/02-identidade-autorizacao.ts` — Ficha sintética de consumidor (`gx_laboratorio_sintetico`), catálogo sintético de operações, checagem de finalidade, ambiente, campos permitidos e teto de classe de dado.
-4. `src/gx/layers/03-politica-seguranca.ts` — Política independente do modelo (nome final pendente — `P-GX-12`), kill switch (global/consumidor/operação), bloqueio de segredos `C4`, detecção heurística de injeção de instrução e enforcement das classes `A/B/C`.
-5. `src/gx/layers/04-contexto-minimo.ts` — Montagem versionada em ordem fixa com delimitação `<dados_nao_confiaveis>` e controle de orçamento de contexto.
-6. `src/gx/layers/05-nucleo-orquestracao.ts` — Máquina de estados com rejeição de transições ilegais por construção, idempotência em memória, limite técnico de concorrência (`RN-GX-32`), circuit breaker e degradação segura.
-7. `src/gx/layers/06-adaptador-ollama.ts` — Adaptador substituível para runtime Ollama privado (`127.0.0.1:11434`), proteção anti-SSRF com allowlist explícita e falha segura quando inacessível.
-8. `src/gx/layers/07-modelo-qwen.ts` — Interface substituível para `qwen3:8b`, com provedor simulado determinístico local (`SimulatedQwenProvider`) e provedor conectado ao adaptador Ollama (`OllamaQwenProvider`).
-9. `src/gx/layers/08-memoria-conhecimento.ts` — Fronteira isolada bloqueada contra gravação persistente (`memoria_persistente_ativa = false`).
-10. `src/gx/layers/09-ferramentas.ts` — Registro controlado com simulador Classe B que exige aprovação humana explícita antes de executar.
-11. `src/gx/layers/10-auditoria-validacao.ts` — Validação de esquema e vazamento `C4` na saída, incerteza honesta (`sem_fundamento`) e buffer circular de auditoria sanitizada em memória.
-12. `server.ts` — API versionada `/api/gx/v1/*` com bloqueio explícito `HTTP 403` contra rotas diretas do Ollama (`/ollama/*`, `/api/generate`, `/api/chat`, `/api/tags`), cabeçalhos de segurança e limite de payload JSON (`64kb`).
-13. Console técnico local em React/Tailwind (`src/App.tsx`, `src/components/OverviewView.tsx`, `LabView.tsx`, `AuditView.tsx`, `GovernanceView.tsx`, `ReportView.tsx`, `types.ts`), carregado sob demanda (sem polling contínuo).
+- **`TESTADO INTERNAMENTE`:**
+  - Arquitetura modular nas 10 camadas (`src/gx/layers/01..10`) e máquina de estados explícita.
+  - Fronteira centralizada de autenticação e RBAC (`src/gx/security/operator-auth.ts`) com negação por padrão, revogação, bootstrap secret opcional em tempo constante e validação de `Host`/`Origin`.
+  - Separação explícita de ambientes (`desenvolvimento`, `homologacao`, `producao`) com startup *fail-closed* em produção (`src/gx/config/env.ts`).
+  - Aprovação humana Classe B vinculada à identidade autenticada no servidor, trava atômica contra duplicidade/tarefa terminal (`409`), rejeição de aprovação inline (`403`) e rejeição de `aprovador_ref` vindo do cliente (`400`).
+  - Validação de saída (Camada 10) executada **estritamente antes** de qualquer ferramenta (Camada 09), com bloqueio confirmado em payload inválido, segredo C4 e `sem_fundamento`.
+  - Camada 09 exigindo vínculo consumidor/operação, ticket emitido pelo núcleo, argumentos tipados sem C4 e saída encapsulada como dado não confiável.
+  - Adaptador Ollama (Camada 06) endurecido contra SSRF, credenciais/query/fragment/path na URL, portas fora da allowlist, IPv4/IPv6 de metadados (`::ffff:169.254.169.254`, `fe80::`, `fd00:ec2::`, `0.0.0.0`), redirecionamentos HTTP `3xx` e DNS rebinding via `lookup` validado na conexão do socket.
+  - Validação estrita de chaves na API, desativação de flags de simulação fora de `desenvolvimento`, rate limit leve em memória, meta-auditoria obrigatória ao limpar auditoria (`auditoria_limpa`) e encerramento gracioso (`SIGTERM`/`SIGINT`).
+  - Console local (`src/`) exigindo abertura de sessão efêmera em memória (nunca salva em `localStorage`/`sessionStorage`), enviando Bearer token e refletindo o estado real do backend.
+  - Ausência total de `@google/genai` e `GEMINI_API_KEY` em `src/`, `server.ts`, `package.json` e `bun.lock`.
+- **`IMPLEMENTADO, MAS NÃO HOMOLOGADO EXTERNAMENTE`:**
+  - Provedor real de autenticação de operadores para produção (`OperatorAuthProvider` plugável; padrão atual `UnconfiguredProductionAuthProvider` recusa com `503` e impede startup em `producao`).
+  - Adaptador e cliente real **Ollama** + modelo **Qwen 3:8B (`qwen3:8b`)** — não executados contra daemon/hardware real neste ambiente.
+- **`PENDENTE`:**
+  - Auditoria externa de segurança / testes de intrusão em ambiente definitivo.
+  - Testes de carga concorrente real e dimensionamento de hardware (`P-GX-08`).
+  - Definição formal do fundador para `P-GX-01` (primeiras tarefas reais), `P-GX-02` (ordem dos produtos), `P-GX-04` (catálogo definitivo de ferramentas), `P-GX-06` (critérios de qualidade), `P-GX-07` (validação jurídica/LGPD e conferência de licença/digest do `qwen3:8b`), `P-GX-09` (orçamento) e `P-GX-12` (nome final da função independente de segurança).
+  - Sincronização Git / commit / push (ambiente sem `.git` e sem credencial de escrita no GitHub).
 
-## 4. Conformidade sobre Gemini / Google AI Studio (`RN-GX-161`)
-- **Código de execução (`src/` e `server.ts`):** zero importações de `@google/genai` e zero ocorrências de `GEMINI_API_KEY`.
-- **`metadata.json`:** não declara `MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API`.
-- **`package.json` e `bun.lock` limpos:** pacote renomeado de `react-example` para `gx-ia-ex`; dependências residuais `@google/genai` e `autoprefixer` removidas e lockfile sincronizado.
+---
 
-## 5. Inventário de arquivos para sincronização manual
-**Arquivos a adicionar na branch `missao-01-fundacao-tecnica`:**
-- `src/gx/types/contracts.ts`
-- `src/gx/layers/01-entrada-validacao.ts` até `src/gx/layers/10-auditoria-validacao.ts`
-- `src/gx/runtime.ts`
-- `server.ts`
-- `tests/gx-foundation.test.ts`
-- `docs-missao-01/RELATORIO-MISSAO-01.md`
-- `.env.example`
-- `.gitignore`
-- `package.json` e `bun.lock` (pacote `gx-ia-ex`, já limpos sem `@google/genai` nem `autoprefixer`)
-- `tsconfig.json`, `vite.config.ts`, `index.html`, `metadata.json` (caso queira incluir o console local completo)
-- `src/main.tsx`, `src/index.css`, `src/App.tsx`, `src/components/*.ts(x)` (console local)
+## 2. Evidências reais de verificação executadas
 
-**Arquivos existentes na `main` a preservar sem modificação:**
-- `README.md` e todos os 20 arquivos em `docs/`.
+- `compile_applet` (build de produção): **sucesso**.
+- `lint_applet` (`tsc --noEmit`): **0 erros**.
+- `npm run test:gx` (`tests/gx-foundation.test.ts`): **13/13 suítes aprovadas** (cobrindo auth/RBAC, fail-closed de produção, `Host`/`Origin`, anti-spoof inline, trava atômica Classe B, pré-validação Camada 10 antes da Camada 09 com spy de 0 chamadas, tickets/argumentos da Camada 09, rejeição de chaves extras e simulação desabilitada, bloqueio de credenciais/path/porta/IPv6-mapped/DNS rebinding/redirect `302` no adaptador Ollama, kill switch, circuit breaker, memória bloqueada e zero-Gemini).
+- `bun audit`: **0 vulnerabilidades** em 212 pacotes.
+- Busca estática `grep -rnIE '@google/genai|GEMINI_API_KEY' src server.ts`: **ZERO_MATCHES**.
+- Verificação HTTP ao vivo em `http://127.0.0.1:3000`:
+  - `GET /api/gx/v1/health`: `200`, `producao_homologada: false`.
+  - Rotas protegidas sem token (`status`, `POST /tasks`, `DELETE /audit`, `kill-switch`): `401`.
+  - Mutação com `Origin` cruzada ou `Origin: null`: `403`.
+  - `Host: evil.example`: `403`.
+  - Tentativa de bypass ao Ollama (`/api/generate`, `/api/tags`, `/ollama/api/chat`): `403`.
+  - Sessão `observador`: `GET /status` (`200`), `POST /governance/kill-switch` (`403`), `DELETE /audit` (`403`).
+  - Sessão `administrador_governanca`: `POST /self-check` (`200`, **14/14 aprovados**, 0 reprovados), Classe B inline spoof (`403`), Classe B pausa (`202`), aprovação com `aprovador_ref` extra (`400`), aprovação legítima (`200`), aprovação duplicada (`409`), query inválida em `/audit?extra=1` (`400`), `DELETE /audit` (`200`, `eventos_restantes: 1` com meta-registro), kill switch ativo (`503`) e desativado, `POST /auth/logout` (`200`) e token revogado (`401`).
 
-**Não copiar para o GitHub:**
-- `node_modules/`, `dist/`, arquivos `.env` locais ou qualquer credencial real.
+---
 
-## 6. Resultados reais de revisão e testes
-- `npm run test:gx`: **17/17 testes aprovados**.
-- `POST /api/gx/v1/self-check`: **12/12 verificações aprovadas**.
-- Testes HTTP reais no servidor local:
-  - Fluxo Classe A sintético: `HTTP 200`, `Concluida`, rótulo `simulada`.
-  - Fluxo Classe B (pausa): `HTTP 202`, `AguardandoAprovacao`.
-  - Fluxo Classe B (após aprovação humana explícita): `HTTP 200`, `Concluida`, simulador executado como dado.
-  - Tentativa de bypass direto ao Ollama (`POST /api/generate` e `GET /api/tags`): `HTTP 403`, `nao_autorizado`.
-  - Kill switch global acionado: `HTTP 503`, `indisponivel` (reabilitado em seguida).
-  - Modo `ollama` sem runtime local: `HTTP 503`, `indisponivel` (degradação segura sem derrubar o servidor).
-- `npm run lint` (`tsc --noEmit`) e `npm run build` (`vite build`): concluídos sem erros.
-- Busca estática `GEMINI_API_KEY|@google/genai` em `src/` e `server.ts`: **nenhuma ocorrência**.
+## 3. Documentos oficiais preservados (não modificados)
 
-## 7. O que ainda NÃO foi testado
-- Execução real com o runtime **Ollama** instalado em máquina/servidor privado.
-- Inferência real com o modelo **Qwen 3:8B (`qwen3:8b`)**, quantização, qualidade em português, latência e consumo de memória/CPU/GPU.
-- Tarefas reais de negócio (aguardam `P-GX-01`).
-- Integração com qualquer produto real do Grupo X (incluindo ARKA EX).
-- Autenticação externa de operadores no endpoint de aprovação humana Classe B (proposto para etapas futuras antes de operações reais).
-- Carga concorrente real em infraestrutura definitiva e testes de invasão/red team externos.
+`README.md` e os 20 arquivos em `docs/` (`00` a `18` + `registro-de-transferencia.md`) permanecem preservados integralmente conforme o commit de referência `GX-ia-ex- main @ 4bb4473`.
 
-## 8. Pendências e riscos
-- **Pendências do fundador:** `P-GX-01` (primeiras tarefas reais), `P-GX-02` (ordem de produtos consumidores), `P-GX-04` (catálogo definitivo de ferramentas), `P-GX-06` (critérios de qualidade por tarefa), `P-GX-07` (validação jurídica/LGPD e licença/digest do artefato `qwen3:8b`), `P-GX-08`/`P-GX-09` (dimensionamento e orçamento), `P-GX-12` (nome final da função independente de segurança).
-- **Riscos:** detecção heurística de prompt injection é camada adicional (não garantia absoluta); aprovação Classe B ainda sem autenticação externa de operadores validada (não expor o servidor publicamente nem considerar pronto para produção); ambiente em nuvem sem rota automática para Ollama privado (`RN-GX-162`).
+## 4. Documentação complementar adicionada
 
-## 9. Instruções seguras para commit manual (sem duplicar repositório)
-```bash
-git clone https://github.com/claudiorobertomelo08-blip/GX-ia-ex-.git
-cd GX-ia-ex-
-git checkout main
-git pull origin main
-git checkout -b missao-01-fundacao-tecnica
+- `docs-missao-01/GUIA-PUBLICACAO-HOMOLOGACAO.md`: separação de ambientes, instalação e execução local, procedimento futuro do Ollama + `qwen3:8b`, adaptadores substituíveis, resumo do contrato `/api/gx/v1/*`, critérios de homologação, checklist pré-publicação e procedimento de rollback.
 
-# Copie do pacote exportado/baixado do AI Studio para esta pasta:
-# - src/
-# - tests/
-# - docs-missao-01/
-# - server.ts, .env.example, .gitignore, package.json, tsconfig.json, vite.config.ts, index.html, metadata.json
-# NÃO sobrescreva README.md nem docs/!
+---
 
-git status
-git diff --stat
-# Confirme que README.md e docs/ permanecem intactos antes de commitar!
+## 5. Riscos remanescentes e o que falta para concluir a Missão 01
 
-git add src tests docs-missao-01 server.ts .env.example .gitignore package.json bun.lock tsconfig.json vite.config.ts index.html metadata.json
-git commit -m "Missão 01: fundação técnica modular da GX-IA-EX (modo simulado)"
-git push -u origin missao-01-fundacao-tecnica
-```
-Depois do push, abra um **Pull Request** de `missao-01-fundacao-tecnica` para `main` para revisão final antes de qualquer merge.
+- **Não declarar pronta para produção:** a Missão 01 não possui autenticação corporativa homologada (OIDC/mTLS/IdP), nem auditoria externa, nem validação em runtime Ollama/Qwen real.
+- **Detecção heurística de injeção de instrução:** é camada adicional de defesa, não garantia absoluta.
+- **Auditoria em memória:** reinicialização do processo limpa eventos; integração com trilha externa sanitizada e imutável depende de fase posterior.
+- **Para encerramento formal da Missão 01:** revisão e sincronização manual pelo fundador no repositório operacional, seguida das definições `P-GX-01`, `P-GX-07` e `P-GX-12` e do agendamento da validação com Ollama + `qwen3:8b` em hardware privado.

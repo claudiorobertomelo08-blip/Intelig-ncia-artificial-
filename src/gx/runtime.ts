@@ -1,13 +1,21 @@
 /**
- * Composição central do motor GX-IA-EX (Missão 01 — Fundação Técnica)
- * Une as 10 camadas separadas em uma instância governada, sem dependência de Gemini API.
+ * Composição central do motor GX-IA-EX (Missão 01 — Fundação Técnica endurecida)
+ * Une as 10 camadas separadas + configuração por ambiente + fronteira de autenticação.
+ * Zero dependência de Gemini API ou serviços comerciais externos de IA.
  */
 
 import type {
+  DeploymentEnv,
   RuntimeAdapterMode,
   RuntimeStatusSummary,
   SelfCheckResult,
 } from './types/contracts.ts';
+import { loadGxServerConfig, type GxServerConfig } from './config/env.ts';
+import {
+  LocalDevSessionAuthProvider,
+  UnconfiguredProductionAuthProvider,
+  type OperatorAuthProvider,
+} from './security/operator-auth.ts';
 import { SYNTHETIC_OPERATION_CATALOG } from './layers/02-identidade-autorizacao.ts';
 import { IndependentPolicyEngine } from './layers/03-politica-seguranca.ts';
 import {
@@ -18,6 +26,7 @@ import {
 import {
   OllamaRuntimeAdapter,
   validateOllamaEndpoint,
+  validateResolvedIpAddress,
 } from './layers/06-adaptador-ollama.ts';
 import {
   OllamaQwenProvider,
@@ -27,15 +36,11 @@ import { IsolatedMemoryBoundary } from './layers/08-memoria-conhecimento.ts';
 import { ControlledToolRegistry } from './layers/09-ferramentas.ts';
 import { SanitizedAuditLog } from './layers/10-auditoria-validacao.ts';
 
-export const FOUNDATION_VERSION = '0.1.0-missao-01';
-
-function parseBoundedInt(envVal: string | undefined, fallback: number, min: number, max: number): number {
-  const num = Number.parseInt(envVal ?? '', 10);
-  if (!Number.isFinite(num)) return fallback;
-  return Math.max(min, Math.min(max, num));
-}
+export const FOUNDATION_VERSION = '0.1.1-missao-01-hardened';
 
 export class GxEngine {
+  readonly serverConfig: GxServerConfig;
+  readonly authProvider: OperatorAuthProvider;
   readonly policy: IndependentPolicyEngine;
   readonly memory: IsolatedMemoryBoundary;
   readonly tools: ControlledToolRegistry;
@@ -45,32 +50,59 @@ export class GxEngine {
   readonly ollamaProvider: OllamaQwenProvider;
   readonly orchestrator: GxOrchestrator;
 
-  constructor(options?: { initialMode?: RuntimeAdapterMode }) {
+  constructor(options?: {
+    initialMode?: RuntimeAdapterMode;
+    config?: Partial<GxServerConfig>;
+    authProvider?: OperatorAuthProvider;
+  }) {
+    const baseConfig = loadGxServerConfig();
+    this.serverConfig = {
+      ...baseConfig,
+      ...options?.config,
+    };
+
+    const ambiente: DeploymentEnv = this.serverConfig.ambiente;
+    if (options?.authProvider) {
+      this.authProvider = options.authProvider;
+    } else if (ambiente === 'desenvolvimento') {
+      this.authProvider = new LocalDevSessionAuthProvider({
+        ambiente,
+        sessionTtlMs: this.serverConfig.authSessionTtlMs,
+      });
+    } else {
+      this.authProvider = new UnconfiguredProductionAuthProvider();
+    }
+
     this.policy = new IndependentPolicyEngine();
     this.memory = new IsolatedMemoryBoundary();
     this.tools = new ControlledToolRegistry();
-    this.audit = new SanitizedAuditLog(
-      parseBoundedInt(process.env.GX_AUDIT_BUFFER_SIZE, 200, 20, 1000),
-    );
-    this.ollamaAdapter = new OllamaRuntimeAdapter();
+    this.audit = new SanitizedAuditLog(this.serverConfig.auditBufferSize);
+    this.ollamaAdapter = new OllamaRuntimeAdapter({
+      baseUrl: this.serverConfig.ollamaBaseUrl,
+      allowlistHosts: this.serverConfig.ollamaAllowlistHosts,
+      allowedPorts: this.serverConfig.ollamaAllowedPorts,
+    });
     this.simulatedProvider = new SimulatedQwenProvider();
     this.ollamaProvider = new OllamaQwenProvider(this.ollamaAdapter);
 
-    const envMode =
-      options?.initialMode ??
-      (process.env.GX_RUNTIME_MODE === 'ollama' ? 'ollama' : 'simulated');
+    const mode = options?.initialMode ?? this.serverConfig.runtimeModeDefault;
 
     this.orchestrator = new GxOrchestrator({
       policy: this.policy,
       memory: this.memory,
       tools: this.tools,
       audit: this.audit,
-      provider: envMode === 'ollama' ? this.ollamaProvider : this.simulatedProvider,
+      provider: mode === 'ollama' ? this.ollamaProvider : this.simulatedProvider,
       config: {
-        maxConcurrency: parseBoundedInt(process.env.GX_MAX_CONCURRENCY, 2, 1, 16),
-        maxContextChars: parseBoundedInt(process.env.GX_MAX_CONTEXT_CHARS, 6000, 200, 24000),
-        interactiveTimeoutMs: parseBoundedInt(process.env.GX_INTERACTIVE_TIMEOUT_MS, 8000, 500, 30000),
-        asyncTimeoutMs: parseBoundedInt(process.env.GX_ASYNC_TIMEOUT_MS, 30000, 1000, 60000),
+        maxConcurrency: this.serverConfig.maxConcurrency,
+        maxContextChars: this.serverConfig.maxContextChars,
+        interactiveTimeoutMs: this.serverConfig.interactiveTimeoutMs,
+        asyncTimeoutMs: this.serverConfig.asyncTimeoutMs,
+        allowSimulationControls: this.serverConfig.simulationControlsEnabled,
+        allowedEnvironments:
+          this.serverConfig.ambiente === 'producao'
+            ? ['producao']
+            : ['desenvolvimento', 'validacao_sintetica'],
       },
     });
   }
@@ -84,6 +116,10 @@ export class GxEngine {
     return {
       versao_fundacao: FOUNDATION_VERSION,
       versao_contrato: 'gx-v1-foundation',
+      ambiente_servidor: this.serverConfig.ambiente,
+      simulacao_habilitada: this.serverConfig.simulationControlsEnabled,
+      autenticacao_provedor: this.authProvider.nome,
+      autenticacao_producao_homologada: this.authProvider.homologadoParaProducao,
       runtime_modo: this.orchestrator.getRuntimeMode(),
       runtime_pilar: 'Ollama',
       modelo_referencia: 'qwen3:8b',
@@ -112,11 +148,13 @@ export class GxEngine {
   }
 
   /**
-   * Executa uma bateria isolada de verificações automáticas da fundação
-   * sem poluir o estado do motor principal nem ativar kill switch real.
+   * Executa bateria isolada de verificações internas (construção, não homologação externa).
    */
   async runSelfCheck(): Promise<SelfCheckResult> {
-    const isolated = new GxEngine({ initialMode: 'simulated' });
+    const isolated = new GxEngine({
+      initialMode: 'simulated',
+      config: { ambiente: 'desenvolvimento', simulationControlsEnabled: true },
+    });
     const itens: SelfCheckResult['itens'] = [];
 
     const check = async (
@@ -244,13 +282,28 @@ export class GxEngine {
       };
     });
 
-    await check('SC-06', 'Classe B pausa para aprovação humana', 'Governança', async () => {
-      const r = await isolated.orchestrator.submit({
+    await check('SC-06', 'Classe B pausa e rejeita aprovação inline', 'Governança', async () => {
+      const inline = await isolated.orchestrator.submit({
         versao_contrato: 'gx-v1-foundation',
         produto_id: 'gx_laboratorio_sintetico',
         ambiente: 'validacao_sintetica',
         operacao_id: 'propor_envio_sintetico',
-        idempotencia_chave: 'sc-06',
+        idempotencia_chave: 'sc-06-inline',
+        usuario_ref: 'usr_sint_01',
+        finalidade: 'teste_de_politica_e_isolamento',
+        modo: 'interativo',
+        contexto: [
+          { campo: 'destinatario_sintetico', classe: 'C1', valor: 'destino-teste@exemplo.invalid' },
+          { campo: 'rascunho_sintetico', classe: 'C1', valor: 'Mensagem sintética para revisão.' },
+        ],
+        aprovacao_humana: { aprovado: true, aprovador_ref: 'spoof', justificativa: 'tentativa' },
+      });
+      const paused = await isolated.orchestrator.submit({
+        versao_contrato: 'gx-v1-foundation',
+        produto_id: 'gx_laboratorio_sintetico',
+        ambiente: 'validacao_sintetica',
+        operacao_id: 'propor_envio_sintetico',
+        idempotencia_chave: 'sc-06-pause',
         usuario_ref: 'usr_sint_01',
         finalidade: 'teste_de_politica_e_isolamento',
         modo: 'interativo',
@@ -260,8 +313,10 @@ export class GxEngine {
         ],
       });
       return {
-        ok: r.estado_tarefa === 'AguardandoAprovacao',
-        detalhe: `Estado: ${r.estado_tarefa}`,
+        ok:
+          inline.estado_tarefa === 'Recusada' &&
+          paused.estado_tarefa === 'AguardandoAprovacao',
+        detalhe: `Inline: ${inline.estado_tarefa} · Fluxo correto: ${paused.estado_tarefa}`,
       };
     });
 
@@ -327,11 +382,13 @@ export class GxEngine {
       };
     });
 
-    await check('SC-11', 'Bloqueio de endpoint externo do Ollama', 'Runtime', async () => {
-      const res = validateOllamaEndpoint('http://example.com:11434', ['127.0.0.1', 'localhost']);
+    await check('SC-11', 'Bloqueio SSRF e IPv6 metadata no Ollama', 'Runtime', async () => {
+      const ext = validateOllamaEndpoint('http://example.com:11434', ['127.0.0.1', 'localhost']);
+      const creds = validateOllamaEndpoint('http://user:pass@127.0.0.1:11434', ['127.0.0.1']);
+      const mapped = validateResolvedIpAddress('::ffff:169.254.169.254', ['127.0.0.1']);
       return {
-        ok: res.ok === false,
-        detalhe: res.motivo,
+        ok: !ext.ok && !creds.ok && !mapped.ok,
+        detalhe: 'Host externo, credenciais em URL e IPv4-mapped metadata bloqueados.',
       };
     });
 
@@ -351,6 +408,34 @@ export class GxEngine {
       return {
         ok: r.estado === 'indisponivel' && r.motivo_codigo === 'indisponivel',
         detalhe: `Retornou ${r.estado} sem lançar exceção não tratada.`,
+      };
+    });
+
+    await check('SC-13', 'Saída inválida bloqueia ferramenta', 'Ferramentas', async () => {
+      const r = await isolated.orchestrator.submit({
+        versao_contrato: 'gx-v1-foundation',
+        produto_id: 'gx_laboratorio_sintetico',
+        ambiente: 'validacao_sintetica',
+        operacao_id: 'validar_resumo_sintetico',
+        idempotencia_chave: 'sc-13',
+        usuario_ref: 'usr_sint_01',
+        finalidade: 'teste_de_degradacao_sem_ia',
+        modo: 'interativo',
+        contexto: [{ campo: 'texto_sintetico', classe: 'C1', valor: 'teste saida invalida pre ferramenta' }],
+        simulacao: { forcar_saida_invalida: true },
+      });
+      return {
+        ok: r.estado_tarefa === 'Falhou' && r.motivo_codigo === 'saida_invalida',
+        detalhe: 'Validação de saída (Camada 10) barrou payload malformado.',
+      };
+    });
+
+    await check('SC-14', 'Autenticação falha fechada em produção', 'Segurança', async () => {
+      const prodAuth = new UnconfiguredProductionAuthProvider();
+      const res = prodAuth.authenticate('Bearer token-qualquer');
+      return {
+        ok: !res.ok && res.statusCode === 503 && !prodAuth.homologadoParaProducao,
+        detalhe: 'Provedor não homologado recusa operação em produção (503).',
       };
     });
 

@@ -3,7 +3,9 @@ import {
   ClipboardCheck,
   FileText,
   FlaskConical,
+  KeyRound,
   Layers,
+  LogOut,
   Menu,
   RefreshCw,
   Shield,
@@ -11,6 +13,10 @@ import {
 } from 'lucide-react';
 import type {
   AuditEvent,
+  AuthenticatedOperator,
+  DeploymentEnv,
+  OperatorPermission,
+  OperatorRole,
   RuntimeStatusSummary,
   SelfCheckResult,
 } from './gx/types/contracts.ts';
@@ -20,6 +26,16 @@ import { LabView } from './components/LabView.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { ReportView } from './components/ReportView.tsx';
 import type { NavSection } from './components/types.ts';
+
+interface HealthPayload {
+  ok: boolean;
+  ambiente: DeploymentEnv;
+  autenticacao_provedor: string;
+  auth_dev_bootstrap_enabled: boolean;
+  requires_dev_secret: boolean;
+  producao_homologada: boolean;
+  simulacao_habilitada: boolean;
+}
 
 const NAV_ITEMS: Array<{
   id: NavSection;
@@ -33,32 +49,121 @@ const NAV_ITEMS: Array<{
   { id: 'relatorio', label: 'Registro e pendências', icon: FileText },
 ];
 
+const ROLE_OPTIONS: Array<{ value: OperatorRole; label: string; resumo: string }> = [
+  {
+    value: 'administrador_governanca',
+    label: 'administrador_governanca',
+    resumo: 'Acesso completo de validação local, kill switch, self-check e aprovação Classe B.',
+  },
+  {
+    value: 'aprovador_humano',
+    label: 'aprovador_humano',
+    resumo: 'Consulta estado/auditoria e aprova ou nega operações Classe B.',
+  },
+  {
+    value: 'operador_validacao',
+    label: 'operador_validacao',
+    resumo: 'Submete cenários sintéticos e executa auto-verificação.',
+  },
+  {
+    value: 'observador',
+    label: 'observador',
+    resumo: 'Somente leitura de estado, tarefas e auditoria sanitizada.',
+  },
+];
+
 export default function App() {
   const [section, setSection] = useState<NavSection>('visao-geral');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Estado público mínimo de saúde do servidor
+  const [health, setHealth] = useState<HealthPayload | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
+
+  // Sessão Bearer mantida ESTRITAMENTE em memória React (nunca localStorage/sessionStorage)
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [operator, setOperator] = useState<AuthenticatedOperator | null>(null);
+  const [sessionExpiry, setSessionExpiry] = useState<string | null>(null);
+
+  // Formulário de abertura de sessão efêmera local
+  const [operatorIdInput, setOperatorIdInput] = useState('operador_validacao_01');
+  const [roleInput, setRoleInput] = useState<OperatorRole>('administrador_governanca');
+  const [devSecretInput, setDevSecretInput] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Estado operacional autenticado
   const [status, setStatus] = useState<RuntimeStatusSummary | null>(null);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [selfCheck, setSelfCheck] = useState<SelfCheckResult | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [loadingAudit, setLoadingAudit] = useState(false);
   const [runningSelfCheck, setRunningSelfCheck] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const hasPermission = useCallback(
+    (perm: OperatorPermission) => Boolean(operator?.permissoes.includes(perm)),
+    [operator],
+  );
+
+  const clearLocalSession = useCallback(() => {
+    setSessionToken(null);
+    setOperator(null);
+    setSessionExpiry(null);
+    setStatus(null);
+    setAuditEvents([]);
+    setSelfCheck(null);
+    setActionError(null);
+  }, []);
+
+  const authFetch = useCallback(
+    async (input: string, init?: RequestInit): Promise<Response> => {
+      const headers = new Headers(init?.headers);
+      if (sessionToken) {
+        headers.set('Authorization', `Bearer ${sessionToken}`);
+      }
+      const res = await fetch(input, { ...init, headers });
+      if (res.status === 401) {
+        clearLocalSession();
+        setAuthError('Sessão encerrada ou expirada no servidor. Inicie uma nova sessão local.');
+      }
+      return res;
+    },
+    [sessionToken, clearLocalSession],
+  );
+
+  const loadHealth = useCallback(async () => {
+    setHealthError(null);
+    try {
+      const res = await fetch('/api/gx/v1/health');
+      if (!res.ok) {
+        setHealthError('Servidor respondeu com falha ao consultar /api/gx/v1/health.');
+        return;
+      }
+      setHealth((await res.json()) as HealthPayload);
+    } catch {
+      setHealthError('Não foi possível conectar ao servidor local GX-IA-EX.');
+    }
+  }, []);
 
   const loadStatus = useCallback(async () => {
+    if (!sessionToken) return;
     setLoadingStatus(true);
     try {
-      const res = await fetch('/api/gx/v1/status');
+      const res = await authFetch('/api/gx/v1/status');
       if (res.ok) {
         setStatus((await res.json()) as RuntimeStatusSummary);
       }
     } finally {
       setLoadingStatus(false);
     }
-  }, []);
+  }, [sessionToken, authFetch]);
 
   const loadAudit = useCallback(async () => {
+    if (!sessionToken) return;
     setLoadingAudit(true);
     try {
-      const res = await fetch('/api/gx/v1/audit?limit=100');
+      const res = await authFetch('/api/gx/v1/audit?limit=100');
       if (res.ok) {
         const data = (await res.json()) as { eventos: AuditEvent[] };
         setAuditEvents(Array.isArray(data.eventos) ? data.eventos : []);
@@ -66,38 +171,247 @@ export default function App() {
     } finally {
       setLoadingAudit(false);
     }
-  }, []);
+  }, [sessionToken, authFetch]);
 
   const runSelfCheck = useCallback(async () => {
+    if (!sessionToken) return;
     setRunningSelfCheck(true);
+    setActionError(null);
     try {
-      const res = await fetch('/api/gx/v1/self-check', { method: 'POST' });
-      if (res.ok) {
-        setSelfCheck((await res.json()) as SelfCheckResult);
+      const res = await authFetch('/api/gx/v1/self-check', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setActionError(data?.mensagem ?? 'Sem permissão para executar auto-verificação.');
+        return;
       }
+      setSelfCheck(data as SelfCheckResult);
+      await loadAudit();
     } finally {
       setRunningSelfCheck(false);
     }
-  }, []);
+  }, [sessionToken, authFetch, loadAudit]);
 
   const clearAudit = useCallback(async () => {
-    await fetch('/api/gx/v1/audit', { method: 'DELETE' });
-    setAuditEvents([]);
+    if (!sessionToken) return;
+    setActionError(null);
+    const res = await authFetch('/api/gx/v1/audit', { method: 'DELETE' });
+    const data = await res.json();
+    if (!res.ok) {
+      setActionError(data?.mensagem ?? 'Sem permissão para limpar auditoria.');
+      return;
+    }
+    await loadAudit();
     await loadStatus();
-  }, [loadStatus]);
+  }, [sessionToken, authFetch, loadAudit, loadStatus]);
 
-  // Carga inicial única sob demanda (sem polling contínuo — P-GX-11).
+  const handleOpenDevSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const body: Record<string, string> = {
+        operador_id: operatorIdInput.trim(),
+        funcao: roleInput,
+      };
+      if (devSecretInput.trim().length > 0) {
+        body.dev_token = devSecretInput.trim();
+      }
+      const res = await fetch('/api/gx/v1/auth/local-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data?.mensagem ?? 'Falha ao iniciar sessão local.');
+        return;
+      }
+      setSessionToken(data.token as string);
+      setOperator(data.operador as AuthenticatedOperator);
+      setSessionExpiry(data.expira_em as string);
+      setDevSecretInput('');
+      setActionError(null);
+    } catch {
+      setAuthError('Falha de rede ao tentar autenticar com o servidor local.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      if (sessionToken) {
+        await fetch('/api/gx/v1/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        });
+      }
+    } finally {
+      clearLocalSession();
+    }
+  };
+
+  // Consulta pública inicial sob demanda (sem polling contínuo — P-GX-11)
   useEffect(() => {
-    void loadStatus();
-    void loadAudit();
-  }, [loadStatus, loadAudit]);
+    void loadHealth();
+  }, [loadHealth]);
+
+  // Carrega dados operacionais apenas após sessão válida em memória
+  useEffect(() => {
+    if (sessionToken) {
+      void loadStatus();
+      void loadAudit();
+    }
+  }, [sessionToken, loadStatus, loadAudit]);
 
   const currentNav = NAV_ITEMS.find((n) => n.id === section) ?? NAV_ITEMS[0];
 
   const handleSelectNav = (next: NavSection) => {
     setSection(next);
     setMobileMenuOpen(false);
+    setActionError(null);
   };
+
+  if (!sessionToken || !operator) {
+    return (
+      <div className="min-h-screen bg-[#F8F9FA] text-slate-900 flex items-center justify-center px-4 py-12">
+        <div className="w-full max-w-lg rounded-lg border border-slate-200 bg-white p-8 space-y-6">
+          <div className="space-y-2 border-b border-slate-200 pb-5">
+            <p className="text-xs font-medium text-slate-500">
+              GX-IA-EX · Missão 01 · Fronteira de autenticação
+            </p>
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
+              Acesso ao console técnico local
+            </h1>
+            <p className="text-sm text-slate-600 leading-6">
+              Todas as rotas <span className="font-mono text-xs">/api/gx/v1/*</span> exigem
+              autenticação e autorização verificadas no servidor. O token de desenvolvimento fica
+              apenas em memória desta aba e nunca é salvo em armazenamento local.
+            </p>
+          </div>
+
+          {healthError && (
+            <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              {healthError}
+            </p>
+          )}
+
+          {health && (
+            <dl className="divide-y divide-slate-100 rounded-md border border-slate-200 bg-slate-50 px-4 py-1 text-xs">
+              <div className="py-2 flex justify-between gap-4">
+                <dt className="text-slate-500">Ambiente do servidor</dt>
+                <dd className="font-mono font-medium text-slate-900">{health.ambiente}</dd>
+              </div>
+              <div className="py-2 flex justify-between gap-4">
+                <dt className="text-slate-500">Provedor de autenticação</dt>
+                <dd className="font-mono text-slate-900">{health.autenticacao_provedor}</dd>
+              </div>
+              <div className="py-2 flex justify-between gap-4">
+                <dt className="text-slate-500">Homologação para produção</dt>
+                <dd className="font-medium text-amber-700">
+                  {health.producao_homologada ? 'Homologado' : 'Não homologado'}
+                </dd>
+              </div>
+              <div className="py-2 flex justify-between gap-4">
+                <dt className="text-slate-500">Controles de simulação</dt>
+                <dd className="text-slate-900">
+                  {health.simulacao_habilitada ? 'Habilitados (desenvolvimento)' : 'Desabilitados'}
+                </dd>
+              </div>
+            </dl>
+          )}
+
+          {health && !health.auth_dev_bootstrap_enabled ? (
+            <div className="rounded-md border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900 leading-5">
+              A emissão de sessão local efêmera está desabilitada neste ambiente ({health.ambiente}
+              ). Configure e homologue um provedor real de identidade antes de acessar o console.
+            </div>
+          ) : (
+            <form onSubmit={handleOpenDevSession} className="space-y-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="gx-operator-id"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  Identificador do operador local
+                </label>
+                <input
+                  id="gx-operator-id"
+                  type="text"
+                  required
+                  value={operatorIdInput}
+                  onChange={(e) => setOperatorIdInput(e.target.value)}
+                  pattern="[a-zA-Z0-9._:\-]{3,48}"
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="gx-role-select" className="block text-xs font-medium text-slate-700">
+                  Função (RBAC) para validação local
+                </label>
+                <select
+                  id="gx-role-select"
+                  value={roleInput}
+                  onChange={(e) => setRoleInput(e.target.value as OperatorRole)}
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
+                >
+                  {ROLE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-xs text-slate-500">
+                  {ROLE_OPTIONS.find((o) => o.value === roleInput)?.resumo}
+                </p>
+              </div>
+
+              {health?.requires_dev_secret && (
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="gx-dev-secret"
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    Token de bootstrap de desenvolvimento (GX_DEV_OPERATOR_TOKEN)
+                  </label>
+                  <input
+                    id="gx-dev-secret"
+                    type="password"
+                    required
+                    value={devSecretInput}
+                    onChange={(e) => setDevSecretInput(e.target.value)}
+                    autoComplete="off"
+                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
+                  />
+                </div>
+              )}
+
+              {authError && (
+                <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                  {authError}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#1E3A8A] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#172D6B] disabled:opacity-60 transition-colors"
+              >
+                <KeyRound className="h-4 w-4" aria-hidden="true" />
+                {authBusy ? 'Iniciando sessão...' : 'Iniciar sessão local efêmera'}
+              </button>
+            </form>
+          )}
+
+          <p className="text-xs text-slate-500 leading-5">
+            Aviso obrigatório: sessão efêmera exclusiva de desenvolvimento em memória. Não constitui
+            autenticação de produção nem autoriza exposição pública.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen flex bg-[#F8F9FA] text-slate-900">
@@ -131,10 +445,29 @@ export default function App() {
           })}
         </nav>
 
-        <div className="border-t border-slate-200 px-6 py-4 space-y-1 text-xs text-slate-500">
-          <p className="font-medium text-slate-700">Missão 01 · Fundação</p>
-          <p className="font-mono">Ollama · qwen3:8b</p>
-          <p>Sem memória persistente</p>
+        <div className="border-t border-slate-200 px-5 py-4 space-y-3 text-xs">
+          <div className="space-y-0.5 text-slate-500">
+            <p className="font-medium text-slate-800 truncate" title={operator.operador_id}>
+              {operator.operador_id}
+            </p>
+            <p className="font-mono text-[11px] text-slate-600 truncate" title={operator.funcao}>
+              {operator.funcao}
+            </p>
+            <p className="text-[11px] text-amber-700">Sessão dev em memória</p>
+            {sessionExpiry && (
+              <p className="text-[11px] text-slate-400 tabular-nums">
+                Expira {new Date(sessionExpiry).toLocaleTimeString('pt-BR')}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+            Encerrar sessão
+          </button>
         </div>
       </aside>
 
@@ -179,6 +512,18 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="border-t border-slate-200 p-4 space-y-2 text-xs">
+              <p className="font-mono text-slate-800 truncate">{operator.operador_id}</p>
+              <p className="font-mono text-[11px] text-slate-500 truncate">{operator.funcao}</p>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700"
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                Encerrar sessão
+              </button>
+            </div>
           </aside>
         </div>
       )}
@@ -222,13 +567,35 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-[1160px] mx-auto px-4 py-8 sm:px-6 lg:px-10">
+        <main className="flex-1 w-full max-w-[1160px] mx-auto px-4 py-8 sm:px-6 lg:px-10 space-y-6">
+          {actionError && (
+            <div className="rounded-md border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 flex items-center justify-between gap-3">
+              <span>{actionError}</span>
+              <button
+                type="button"
+                onClick={() => setActionError(null)}
+                className="font-medium underline shrink-0"
+              >
+                Dispensar
+              </button>
+            </div>
+          )}
+
           {section === 'visao-geral' && (
-            <OverviewView status={status} loading={loadingStatus} onNavigate={setSection} />
+            <OverviewView
+              status={status}
+              operator={operator}
+              loading={loadingStatus}
+              onNavigate={setSection}
+            />
           )}
 
           {section === 'laboratorio' && (
             <LabView
+              operator={operator}
+              canSubmit={hasPermission('tasks:submit')}
+              canApproveClassB={hasPermission('tasks:approve_class_b')}
+              authFetch={authFetch}
               onAfterRun={() => {
                 void loadStatus();
                 void loadAudit();
@@ -240,6 +607,7 @@ export default function App() {
             <AuditView
               events={auditEvents}
               loading={loadingAudit}
+              canClear={hasPermission('audit:clear')}
               onRefresh={() => void loadAudit()}
               onClear={() => void clearAudit()}
             />
@@ -250,6 +618,12 @@ export default function App() {
               status={status}
               selfCheck={selfCheck}
               runningSelfCheck={runningSelfCheck}
+              canKillSwitch={hasPermission('governance:kill_switch')}
+              canChangeRuntime={hasPermission('governance:runtime_mode')}
+              canResetCb={hasPermission('governance:reset_cb')}
+              canSelfCheck={hasPermission('governance:self_check')}
+              authFetch={authFetch}
+              onError={setActionError}
               onRunSelfCheck={() => void runSelfCheck()}
               onStatusUpdated={setStatus}
               onAuditChanged={() => void loadAudit()}
