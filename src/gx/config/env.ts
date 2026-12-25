@@ -1,10 +1,12 @@
 /**
- * GX-IA-EX — Configuração explícita por ambiente (Missão 01 — Endurecimento)
+ * GX-IA-EX — Configuração explícita por ambiente (Missão 01 — Endurecida)
  *
- * Separação estrita entre:
- * - desenvolvimento (local, console técnico + simulação sintética permitida)
- * - homologacao (pré-validação controlada, exige autenticação configurada e desativa simulação livre)
- * - producao (BLOQUEADA na Missão 01 até implementação e homologação de provedor real de identidade)
+ * Separação estrita entre 4 perfis:
+ * - desenvolvimento (local loopback; sem confiança em X-Forwarded-* por padrão)
+ * - preview_externo (URL externa gerenciada / preview; exige GX_DEV_OPERATOR_TOKEN >= 16 chars
+ *   para qualquer função privilegiada; proxy confiável restrito a loopback por padrão)
+ * - homologacao (pré-validação controlada; sem sessão dev e sem simulação livre)
+ * - producao (BLOQUEADA na Missão 01 até homologação de provedor real de identidade)
  *
  * IMPORTANTE: Nenhum campo enviado pelo cliente pode alterar o ambiente do servidor.
  */
@@ -18,7 +20,9 @@ export interface GxServerConfig {
   runtimeModeDefault: RuntimeAdapterMode;
   simulationControlsEnabled: boolean;
   allowedHosts: string[];
+  trustedProxies: string[];
   devOperatorTokenConfigured: boolean;
+  devOperatorTokenStrong: boolean;
   ollamaBaseUrl: string;
   ollamaAllowlistHosts: string[];
   ollamaAllowedPorts: number[];
@@ -28,6 +32,7 @@ export interface GxServerConfig {
   asyncTimeoutMs: number;
   auditBufferSize: number;
   rateLimitPerMinute: number;
+  authRateLimitPerMinute: number;
   authSessionTtlMs: number;
 }
 
@@ -42,10 +47,33 @@ function parseBoundedInt(
   return Math.max(min, Math.min(max, num));
 }
 
+function extractHostFromUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl || rawUrl.trim() === '' || rawUrl.includes('MY_APP_URL')) return null;
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1';
+}
+
 function resolveDeploymentEnv(): DeploymentEnv {
   const explicit = (process.env.GX_ENV ?? '').trim().toLowerCase();
   if (explicit === 'producao' || explicit === 'production') return 'producao';
   if (explicit === 'homologacao' || explicit === 'staging') return 'homologacao';
+  if (explicit === 'preview_externo' || explicit === 'preview') return 'preview_externo';
+
+  // Mesmo se GX_ENV não estiver definido (ou for "desenvolvimento"), uma APP_URL externa
+  // classifica o ambiente como preview_externo para impedir emissão livre de sessões admin.
+  const appHost = extractHostFromUrl(process.env.APP_URL);
+  if (appHost && !isLoopbackHost(appHost)) {
+    return 'preview_externo';
+  }
+
   if (explicit === 'desenvolvimento' || explicit === 'development') return 'desenvolvimento';
 
   if ((process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production') {
@@ -54,13 +82,23 @@ function resolveDeploymentEnv(): DeploymentEnv {
   return 'desenvolvimento';
 }
 
-function extractHostFromUrl(rawUrl: string | undefined): string | null {
-  if (!rawUrl || rawUrl.trim() === '' || rawUrl.includes('MY_APP_URL')) return null;
-  try {
-    return new URL(rawUrl).hostname.toLowerCase();
-  } catch {
-    return null;
+function resolveTrustedProxies(ambiente: DeploymentEnv): string[] {
+  const raw = (process.env.GX_TRUSTED_PROXIES ?? '').trim();
+  if (raw.toLowerCase() === 'none' || raw.toLowerCase() === 'false') {
+    return [];
   }
+  if (raw.length > 0) {
+    return raw
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .filter((item) => item.length > 0 && item !== '*');
+  }
+  // Apenas no preview gerenciado atrás do proxy local da plataforma confiamos em loopback.
+  // Em desenvolvimento local, homologação e produção, NENHUM cabeçalho X-Forwarded-* é confiado por padrão.
+  if (ambiente === 'preview_externo') {
+    return ['loopback'];
+  }
+  return [];
 }
 
 export function loadGxServerConfig(): GxServerConfig {
@@ -74,14 +112,16 @@ export function loadGxServerConfig(): GxServerConfig {
   const envHosts = (process.env.GX_ALLOWED_HOSTS ?? '')
     .split(',')
     .map((h) => h.trim().toLowerCase())
-    .filter(Boolean);
+    .filter((h) => h.length > 0 && h !== '*');
   for (const h of envHosts) allowedHostSet.add(h);
 
-  // Em desenvolvimento dentro de preview gerenciado, permite estritamente o host de APP_URL se definido
-  if (ambiente === 'desenvolvimento') {
+  // Em desenvolvimento ou preview_externo, permite estritamente o host de APP_URL se definido
+  if (ambiente === 'desenvolvimento' || ambiente === 'preview_externo') {
     const appHost = extractHostFromUrl(process.env.APP_URL);
     if (appHost) allowedHostSet.add(appHost);
   }
+
+  const trustedProxies = resolveTrustedProxies(ambiente);
 
   const ollamaAllowlistHosts = (process.env.GX_OLLAMA_ALLOWLIST ?? '127.0.0.1,localhost,::1')
     .split(',')
@@ -93,12 +133,15 @@ export function loadGxServerConfig(): GxServerConfig {
     .map((p) => Number.parseInt(p.trim(), 10))
     .filter((p) => Number.isFinite(p) && p >= 1 && p <= 65535);
 
-  // Controles de simulação são ESTRITAMENTE desativados em homologação (quando não habilitados) e em produção
+  // Controles de simulação são ESTRITAMENTE desativados em homologação e produção
   const simulationControlsEnabled =
-    ambiente === 'desenvolvimento' && process.env.GX_ALLOW_SIMULATION !== 'false';
+    (ambiente === 'desenvolvimento' || ambiente === 'preview_externo') &&
+    process.env.GX_ALLOW_SIMULATION !== 'false';
 
   const runtimeModeDefault: RuntimeAdapterMode =
     process.env.GX_RUNTIME_MODE === 'ollama' ? 'ollama' : 'simulated';
+
+  const rawDevToken = (process.env.GX_DEV_OPERATOR_TOKEN ?? '').trim();
 
   return {
     ambiente,
@@ -107,7 +150,9 @@ export function loadGxServerConfig(): GxServerConfig {
     runtimeModeDefault,
     simulationControlsEnabled,
     allowedHosts: Array.from(allowedHostSet),
-    devOperatorTokenConfigured: Boolean((process.env.GX_DEV_OPERATOR_TOKEN ?? '').trim()),
+    trustedProxies,
+    devOperatorTokenConfigured: rawDevToken.length > 0,
+    devOperatorTokenStrong: rawDevToken.length >= 16,
     ollamaBaseUrl: process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434',
     ollamaAllowlistHosts,
     ollamaAllowedPorts: ollamaAllowedPorts.length > 0 ? ollamaAllowedPorts : [11434],
@@ -117,13 +162,20 @@ export function loadGxServerConfig(): GxServerConfig {
     asyncTimeoutMs: parseBoundedInt(process.env.GX_ASYNC_TIMEOUT_MS, 30000, 1000, 60000),
     auditBufferSize: parseBoundedInt(process.env.GX_AUDIT_BUFFER_SIZE, 200, 20, 1000),
     rateLimitPerMinute: parseBoundedInt(process.env.GX_RATE_LIMIT_PER_MIN, 120, 10, 1000),
-    authSessionTtlMs: parseBoundedInt(process.env.GX_DEV_SESSION_TTL_MS, 30 * 60 * 1000, 60_000, 4 * 60 * 60 * 1000),
+    authRateLimitPerMinute: parseBoundedInt(process.env.GX_AUTH_RATE_LIMIT_PER_MIN, 15, 5, 120),
+    authSessionTtlMs: parseBoundedInt(
+      process.env.GX_DEV_SESSION_TTL_MS,
+      30 * 60 * 1000,
+      60_000,
+      4 * 60 * 60 * 1000,
+    ),
   };
 }
 
 /**
  * Guardrail fail-closed de inicialização.
- * Recusa inicialização em produção sem provedor de autenticação real homologado.
+ * Recusa inicialização em produção sem provedor de autenticação real homologado
+ * e recusa controles de simulação em homologação ou produção.
  */
 export function assertStartupPolicy(
   config: GxServerConfig,
@@ -134,9 +186,12 @@ export function assertStartupPolicy(
       'Inicialização recusada (fail-closed): GX-IA-EX Missão 01 não possui provedor de autenticação de operadores homologado para produção.',
     );
   }
-  if (config.ambiente === 'producao' && config.simulationControlsEnabled) {
+  if (
+    (config.ambiente === 'producao' || config.ambiente === 'homologacao') &&
+    config.simulationControlsEnabled
+  ) {
     throw new Error(
-      'Inicialização recusada (fail-closed): controles de simulação são proibidos em produção.',
+      `Inicialização recusada (fail-closed): controles de simulação são proibidos em ${config.ambiente}.`,
     );
   }
 }

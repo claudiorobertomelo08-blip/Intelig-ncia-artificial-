@@ -10,22 +10,26 @@
 
 | Ambiente (`GX_ENV`) | Sessão dev efêmera | Controles de simulação | Comportamento do startup | Uso permitido |
 |---|---|---|---|---|
-| `desenvolvimento` | Habilitada em memória (`LocalDevSessionAuthProvider`) | Habilitados (a menos que `GX_ALLOW_SIMULATION="false"`) | Sobe em `127.0.0.1` por padrão | Estação local isolada e validação técnica sintética |
-| `homologacao` | **Bloqueada (403)** | **Forçadamente desativados** | Exige provedor real de identidade (`UnconfiguredProductionAuthProvider` retorna `503`) | Pré-validação controlada após conectar IdP/OIDC/mTLS e Ollama privado |
-| `producao` | **Bloqueada (403)** | **Proibidos** | **`assertStartupPolicy` encerra o processo (*fail-closed*)** | Apenas após concluir homologação externa, auditoria e aprovação formal do fundador |
+| `desenvolvimento` | Habilitada em memória (`LocalDevSessionAuthProvider`); funções privilegiadas exigem `GX_DEV_OPERATOR_TOKEN` **ou** claim único via loopback (`scrypt`) | Habilitados (a menos que `GX_ALLOW_SIMULATION="false"`) | Sobe em `127.0.0.1` por padrão; `trust proxy` desligado salvo `GX_TRUSTED_PROXIES` | Estação local isolada e validação técnica sintética |
+| `preview_externo` | Auto-ativado quando `APP_URL` não é loopback; sem `GX_DEV_OPERATOR_TOKEN` forte (`>= 16` chars), libera **somente `observador`** | Controlados pelo servidor (`GX_ALLOW_SIMULATION`) | `trust proxy` padrão `loopback` (desativável com `GX_TRUSTED_PROXIES="none"`) | Pré-visualização controlada em ambiente de desenvolvimento remoto (sem dados reais) |
+| `homologacao` | **Bloqueada (403)** | **Forçadamente desativados** | Exige provedor real de identidade (`UnconfiguredProductionAuthProvider` retorna `503`); `trust proxy` desligado por padrão | Pré-validação controlada após conectar IdP/OIDC/mTLS e Ollama privado |
+| `producao` | **Bloqueada (403)** | **Proibidos** | **`assertStartupPolicy` encerra o processo (*fail-closed*)**; `trust proxy` desligado por padrão | Apenas após concluir homologação externa, auditoria e aprovação formal do fundador |
 
-Nenhum campo enviado pelo cliente (`ambiente`, `simulacao`, `aprovador_ref`, etc.) consegue sobrescrever a política definida no servidor.
+Nenhum campo enviado pelo cliente (`ambiente`, `simulacao`, `aprovador_ref`, etc.) consegue sobrescrever a política definida no servidor. Cabeçalhos `X-Forwarded-*` são ignorados quando o peer TCP direto não consta em `GX_TRUSTED_PROXIES`.
 
 ---
 
 ## 2. Variáveis de ambiente documentadas (`.env.example`)
 
-- `GX_ENV`: `"desenvolvimento"` | `"homologacao"` | `"producao"`.
+- `GX_ENV`: `"desenvolvimento"` | `"preview_externo"` | `"homologacao"` | `"producao"`.
 - `GX_BIND_HOST` / `PORT`: padrão seguro `127.0.0.1:3000`.
-- `GX_ALLOWED_HOSTS`: hosts adicionais aceitos pelo filtro de `Host`/`Origin` (separados por vírgula; loopback já é permitido).
-- `GX_DEV_OPERATOR_TOKEN`: segredo opcional exigido em tempo constante para emitir sessões dev locais via `/api/gx/v1/auth/local-session`.
+- `APP_URL`: URL externa do ambiente (valores não-loopback elevam automaticamente para `preview_externo` caso `GX_ENV` esteja ausente ou em `desenvolvimento`).
+- `GX_ALLOWED_HOSTS`: hosts adicionais aceitos pelo filtro de `Host`/`Origin` (separados por vírgula; `*` é rejeitado).
+- `GX_TRUSTED_PROXIES`: lista explícita de proxies reversos confiáveis (ex.: `loopback`, IPs ou CIDRs; `*` é rejeitado; `none` desativa completamente). Padrão: `[]` fora de `preview_externo` e `['loopback']` em `preview_externo`.
+- `GX_DEV_OPERATOR_TOKEN`: segredo exigido em tempo constante para sessões dev em `/api/gx/v1/auth/local-session`. Em `preview_externo`, funções privilegiadas exigem comprimento mínimo de **16 caracteres**.
 - `GX_DEV_SESSION_TTL_MS`: tempo de vida em ms da sessão efêmera local (padrão `1800000`, 30 min).
-- `GX_ALLOW_SIMULATION`: controla simulação apenas em `desenvolvimento`.
+- `GX_AUTH_RATE_LIMIT_PER_MIN`: limite de requisições por minuto por IP nas rotas de autenticação (padrão `15`).
+- `GX_ALLOW_SIMULATION`: controla simulação apenas fora de `homologacao`/`producao`.
 - `GX_RUNTIME_MODE`: `"simulated"` (padrão Missão 01) | `"ollama"`.
 - `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `GX_OLLAMA_ALLOWLIST`, `GX_OLLAMA_ALLOWED_PORTS`: configuração privada do adaptador Ollama (padrão `http://127.0.0.1:11434`, `qwen3:8b`, porta `11434`).
 - `GX_MAX_CONCURRENCY`, `GX_MAX_CONTEXT_CHARS`, `GX_INTERACTIVE_TIMEOUT_MS`, `GX_ASYNC_TIMEOUT_MS`, `GX_AUDIT_BUFFER_SIZE`, `GX_RATE_LIMIT_PER_MIN`: limites técnicos de proteção operacional.
@@ -56,6 +60,8 @@ npm run dev
 
 Para encerrar corretamente, utilize `SIGINT` (`Ctrl+C`) ou `SIGTERM`: o servidor executa encerramento gracioso (`server.close()` com timeout de segurança de 5s).
 
+> **Observação sobre `package.json` (`"start": "node server.ts"`):** mantido por compatibilidade com o contrato de execução da plataforma. Como `server.ts` contém declarações TypeScript (`declare global { namespace Express ... }`), fora de um executor compatível com TypeScript utilize `tsx server.ts` (ou compile antes para JavaScript).
+
 ---
 
 ## 4. Procedimento futuro de configuração privada do Ollama + `qwen3:8b`
@@ -75,7 +81,7 @@ Para encerrar corretamente, utilize `SIGINT` (`Ctrl+C`) ou `SIGTERM`: o servidor
 
 | Interface / Módulo | Implementação atual (Missão 01) | Como substituir em etapas futuras |
 |---|---|---|
-| `OperatorAuthProvider` (`src/gx/security/operator-auth.ts`) | `LocalDevSessionAuthProvider` (dev) e `UnconfiguredProductionAuthProvider` (fail-closed `503`) | Implementar OIDC/JWT com JWKS, mTLS ou IdP corporativo com `homologadoParaProducao = true` após homologação |
+| `OperatorAuthProvider` (`src/gx/security/operator-auth.ts`) | `LocalDevSessionAuthProvider` (`desenvolvimento`/`preview_externo`) e `UnconfiguredProductionAuthProvider` (fail-closed `503`) | Implementar OIDC/JWT com JWKS, mTLS ou IdP corporativo com `homologadoParaProducao = true` após homologação |
 | `OllamaRuntimeAdapter` (`src/gx/layers/06-adaptador-ollama.ts`) | Cliente HTTP/HTTPS nativo com anti-SSRF, bloqueio `3xx`, anti-DNS rebinding e limite de 256 KB | Manter políticas de rede e ajustar transporte privado/mTLS se o Ollama rodar em host interno dedicado |
 | `ModelProvider` (`src/gx/layers/07-modelo-qwen.ts`) | `SimulatedQwenProvider` e `OllamaQwenProvider` | Plugável sem alterar orquestrador, política independente ou contrato `/api/gx/v1/*` |
 | `IsolatedMemoryBoundary` (`src/gx/layers/08-memoria-conhecimento.ts`) | Memória persistente bloqueada (`persistenciaAtiva = false`) | Ativar apenas em missão autorizada com isolamento estrito por `produto_id` e retenção aprovada |
@@ -87,14 +93,15 @@ Para encerrar corretamente, utilize `SIGINT` (`Ctrl+C`) ou `SIGTERM`: o servidor
 
 | Método e rota | Permissão exigida | Observações |
 |---|---|---|
-| `GET /api/gx/v1/health` | Pública (mínima) | Sem dados sensíveis; informa ambiente e se dev bootstrap está habilitado |
-| `POST /api/gx/v1/auth/local-session` | Somente `desenvolvimento` | Chaves estritas: `operador_id`, `funcao`, `dev_token` opcional (`403` fora de dev) |
+| `GET /api/gx/v1/health` | Pública (mínima) | Sem dados sensíveis; informa ambiente, `auth_bootstrap_modo`, `privileged_roles_enabled`, `allowed_roles` e status de claim local |
+| `POST /api/gx/v1/auth/claim-dev-admin` | Somente `desenvolvimento` loopback direto | Define senha administrativa efêmera em memória (`scrypt`, mín. 12 chars, uso único, `409` em repetição); bloqueado com `X-Forwarded-*` ou em `preview_externo` (`403`) |
+| `POST /api/gx/v1/auth/local-session` | `desenvolvimento` / `preview_externo` | Rate limit dedicado (`GX_AUTH_RATE_LIMIT_PER_MIN`); chaves estritas (`operador_id`, `funcao`, `dev_token` opcional); em `preview_externo` sem token forte libera apenas `observador` |
 | `GET /api/gx/v1/auth/me` | `status:read` | Identidade e permissões verificadas no servidor |
 | `POST /api/gx/v1/auth/logout` | Aberta (revoga Bearer) | Remove sessão efêmera da memória e registra auditoria |
-| `GET /api/gx/v1/status` | `status:read` | Estado consolidado, ambiente, provedor auth, kill switch, disjuntor e diagnóstico Ollama |
+| `GET /api/gx/v1/status` | `status:read` | Estado consolidado, ambiente, provedor auth, `auth_bootstrap_modo`, `trusted_proxies_ativos`, kill switch, disjuntor e diagnóstico Ollama |
 | `POST /api/gx/v1/tasks` | `tasks:submit` | Executa as 10 camadas; rejeita aprovação inline e chaves extras |
 | `GET /api/gx/v1/tasks` | `tasks:read` | Tarefas em memória da sessão atual |
-| `POST /api/gx/v1/tasks/:taskId/approval` | `tasks:approve_class_b` | Aceita somente `aprovado` e `justificativa`; identidade vem da sessão; trava `409` contra duplicidade |
+| `POST /api/gx/v1/tasks/:taskId/approval` | `tasks:approve_class_b` | Aceita somente `aprovado` e `justificativa`; identidade vem da sessão; reavalia política/kill switch antes de executar; trava `409` contra duplicidade |
 | `GET /api/gx/v1/audit` | `audit:read` | Aceita somente query param `limit` (`1..200`) |
 | `DELETE /api/gx/v1/audit` | `audit:clear` | Limpa buffer e grava imediatamente meta-evento `auditoria_limpa` |
 | `POST /api/gx/v1/governance/kill-switch` | `governance:kill_switch` | Chaves estritas; grava operador e motivo na auditoria |

@@ -721,6 +721,39 @@ export class GxOrchestrator {
       return { ok: true, statusCode: 200, response };
     }
 
+    // Reavalia kill switch antes de executar tarefa Classe B aprovada
+    // (impede bypass caso a governança tenha acionado o bloqueio enquanto a tarefa aguardava revisão).
+    const postApprovalPolicy = this.policy.evaluate(entry.request, entry.operation);
+    if (postApprovalPolicy.bloqueado_por_kill_switch || postApprovalPolicy.decisao === 'negar') {
+      entry.machine.transition(
+        'Recusada',
+        '03-Política',
+        postApprovalPolicy.motivo || 'Bloqueada por política/kill switch após aprovação.',
+      );
+      entry.trace.push({
+        camada_num: 3,
+        camada: 'Política independente (pós-aprovação)',
+        decisao: 'negar',
+        resumo: postApprovalPolicy.motivo,
+        duracao_ms: Date.now() - startedAt,
+      });
+      const response = this.buildFailureResponse({
+        status: postApprovalPolicy.bloqueado_por_kill_switch ? 'indisponivel' : 'recusada',
+        taskState: entry.machine.state,
+        code: postApprovalPolicy.codigo_erro ?? 'indisponivel',
+        message: postApprovalPolicy.motivo,
+        taskId,
+        correlationId: entry.snapshot.correlation_id,
+        startedAt,
+        transicoes: entry.machine.history,
+        trilha: entry.trace,
+      });
+      entry.snapshot.estado_tarefa = entry.machine.state;
+      entry.snapshot.atualizada_em = new Date().toISOString();
+      entry.snapshot.resposta = response;
+      return { ok: true, statusCode: 200, response };
+    }
+
     entry.trace.push({
       camada_num: 3,
       camada: 'Aprovação humana autenticada',
@@ -1205,7 +1238,7 @@ export class GxOrchestrator {
         },
       });
 
-      this.idempotencyCache.set(idempKey, { payloadHash, response });
+      this.rememberIdempotency(idempKey, { payloadHash, response });
       this.storeTaskSnapshot(
         taskId,
         correlationId,
@@ -1260,6 +1293,16 @@ export class GxOrchestrator {
       approvedOperator,
     });
     this.trimTaskBuffer();
+  }
+
+  private rememberIdempotency(key: string, record: IdempotencyRecord): void {
+    this.idempotencyCache.set(key, record);
+    if (this.idempotencyCache.size > 200) {
+      const oldestKey = this.idempotencyCache.keys().next().value;
+      if (typeof oldestKey === 'string') {
+        this.idempotencyCache.delete(oldestKey);
+      }
+    }
   }
 
   private trimTaskBuffer(): void {

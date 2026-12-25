@@ -89,7 +89,11 @@ export type ExecutionMode = 'interativo' | 'assincrono';
 export type RuntimeAdapterMode = 'simulated' | 'ollama';
 
 /** Ambiente explícito do servidor (nunca escolhido livremente pelo cliente). */
-export type DeploymentEnv = 'desenvolvimento' | 'homologacao' | 'producao';
+export type DeploymentEnv =
+  | 'desenvolvimento'
+  | 'preview_externo'
+  | 'homologacao'
+  | 'producao';
 
 /** Funções de operador para controle de acesso RBAC. */
 export type OperatorRole =
@@ -311,8 +315,15 @@ export interface RuntimeStatusSummary {
   versao_contrato: ContractVersion;
   ambiente_servidor: DeploymentEnv;
   simulacao_habilitada: boolean;
+  trusted_proxies_ativos: boolean;
   autenticacao_provedor: string;
   autenticacao_producao_homologada: boolean;
+  auth_bootstrap_modo:
+    | 'token_env'
+    | 'claim_loopback_scrypt'
+    | 'somente_observador_preview'
+    | 'producao_nao_configurada'
+    | 'externo';
   runtime_modo: RuntimeAdapterMode;
   runtime_pilar: 'Ollama';
   modelo_referencia: 'qwen3:8b';

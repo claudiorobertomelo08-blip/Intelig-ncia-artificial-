@@ -261,15 +261,17 @@ export function OverviewView({ status, operator, loading, onNavigate }: Overview
           </h3>
           <dl className="divide-y divide-slate-100 text-sm">
             <div className="py-3 flex justify-between gap-4">
-              <dt className="text-slate-500">Provedor de autenticação</dt>
+              <dt className="text-slate-500">Provedor / modo de bootstrap</dt>
               <dd className="font-mono text-xs text-slate-900 text-right">
-                {status?.autenticacao_provedor ?? 'sessao_dev_efemera_local'}
+                {status?.auth_bootstrap_modo ?? 'carregando'}
               </dd>
             </div>
             <div className="py-3 flex justify-between gap-4">
-              <dt className="text-slate-500">Simulação controlada</dt>
+              <dt className="text-slate-500">Proxies confiáveis (X-Forwarded-*)</dt>
               <dd className="text-slate-900 text-right">
-                {status?.simulacao_habilitada ? 'Habilitada em dev' : 'Bloqueada pelo servidor'}
+                {status?.trusted_proxies_ativos
+                  ? 'Somente lista explícita'
+                  : 'Desabilitado (padrão seguro)'}
               </dd>
             </div>
             <div className="py-3 flex justify-between gap-4">

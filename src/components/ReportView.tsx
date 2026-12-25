@@ -16,11 +16,15 @@ export function ReportView() {
       status: 'TESTADO INTERNAMENTE',
     },
     {
-      item: 'Autenticação e RBAC centralizados nas rotas /api/gx/v1/* (dev efêmera)',
+      item: 'Autenticação e RBAC com bloqueio de funções privilegiadas sem bootstrap seguro',
       status: 'TESTADO INTERNAMENTE',
     },
     {
-      item: 'Aprovação Classe B com trava atômica e rejeição de aprovação inline',
+      item: 'Confiança explícita em proxies (X-Forwarded-Host ignorado fora de GX_TRUSTED_PROXIES)',
+      status: 'TESTADO INTERNAMENTE',
+    },
+    {
+      item: 'Aprovação Classe B atômica com reavaliação de kill switch pós-pausa',
       status: 'TESTADO INTERNAMENTE',
     },
     {
@@ -49,15 +53,15 @@ export function ReportView() {
     <div className="space-y-8 max-w-4xl">
       <div className="border-b border-slate-200 pb-6 space-y-2">
         <p className="text-xs text-slate-500">
-          Docs oficiais: GX-ia-ex- (main @ 4bb4473) · Operacional: Intelig-ncia-artificial- (main)
+          Repositório oficial: Intelig-ncia-artificial- · Baseline verificado: dc65557 (main)
         </p>
         <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-          Registro da Missão 01 e estado de homologação
+          Registro da Missão 01 e preparação da próxima etapa
         </h1>
         <p className="text-sm text-slate-600">
-          Endurecimento técnico aplicado após a auditoria inicial sem iniciar a Missão 02, sem
-          publicação, sem gasto e sem alterar os arquivos oficiais em README.md e docs/. Nenhum
-          commit, push ou merge foi executado neste ambiente.
+          Auditoria e endurecimento aplicados sobre a fundação existente sem iniciar integrações
+          reais, sem publicação e sem gasto. A visibilidade pública do repositório é intencional
+          por decisão do fundador; a sincronização oficial com o GitHub é conduzida pelo fundador.
         </p>
       </div>
 
@@ -122,15 +126,17 @@ export function ReportView() {
       <section className="rounded-lg border border-slate-200 bg-white p-6 space-y-2 text-sm text-slate-600 leading-6">
         <h2 className="text-base font-semibold text-slate-900">Documentação técnica atualizada</h2>
         <p>
-          O relatório completo de auditoria e endurecimento está em{' '}
+          O relatório completo está em{' '}
           <span className="font-mono text-xs text-slate-900">
             docs-missao-01/RELATORIO-MISSAO-01.md
           </span>
-          . O guia de preparação para homologação e publicação futura (separação de ambientes,
-          setup do Ollama com <span className="font-mono text-xs">qwen3:8b</span>, adaptadores
-          substituíveis, checklist e rollback) está em{' '}
+          , o guia de homologação/publicação futura em{' '}
           <span className="font-mono text-xs text-slate-900">
             docs-missao-01/GUIA-PUBLICACAO-HOMOLOGACAO.md
+          </span>{' '}
+          e a proposta técnica da próxima etapa em{' '}
+          <span className="font-mono text-xs text-slate-900">
+            docs-missao-01/PROPOSTA-PROXIMA-ETAPA.md
           </span>
           .
         </p>

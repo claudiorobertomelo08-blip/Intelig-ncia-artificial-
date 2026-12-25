@@ -30,9 +30,17 @@ import type { NavSection } from './components/types.ts';
 interface HealthPayload {
   ok: boolean;
   ambiente: DeploymentEnv;
-  autenticacao_provedor: string;
   auth_dev_bootstrap_enabled: boolean;
+  auth_bootstrap_modo:
+    | 'token_env'
+    | 'claim_loopback_scrypt'
+    | 'somente_observador_preview'
+    | 'producao_nao_configurada';
   requires_dev_secret: boolean;
+  dev_admin_claim_allowed: boolean;
+  dev_admin_claimed: boolean;
+  privileged_roles_enabled: boolean;
+  allowed_roles: OperatorRole[];
   producao_homologada: boolean;
   simulacao_habilitada: boolean;
 }
@@ -87,8 +95,10 @@ export default function App() {
 
   // Formulário de abertura de sessão efêmera local
   const [operatorIdInput, setOperatorIdInput] = useState('operador_validacao_01');
-  const [roleInput, setRoleInput] = useState<OperatorRole>('administrador_governanca');
+  const [roleInput, setRoleInput] = useState<OperatorRole>('observador');
   const [devSecretInput, setDevSecretInput] = useState('');
+  const [claimPasswordInput, setClaimPasswordInput] = useState('');
+  const [claimMessage, setClaimMessage] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -140,7 +150,13 @@ export default function App() {
         setHealthError('Servidor respondeu com falha ao consultar /api/gx/v1/health.');
         return;
       }
-      setHealth((await res.json()) as HealthPayload);
+      const payload = (await res.json()) as HealthPayload;
+      setHealth(payload);
+      if (payload.allowed_roles && payload.allowed_roles.length > 0) {
+        setRoleInput((prev) =>
+          payload.allowed_roles.includes(prev) ? prev : payload.allowed_roles[0],
+        );
+      }
     } catch {
       setHealthError('Não foi possível conectar ao servidor local GX-IA-EX.');
     }
@@ -203,6 +219,35 @@ export default function App() {
     await loadAudit();
     await loadStatus();
   }, [sessionToken, authFetch, loadAudit, loadStatus]);
+
+  const handleClaimLocalAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthBusy(true);
+    setAuthError(null);
+    setClaimMessage(null);
+    try {
+      const res = await fetch('/api/gx/v1/auth/claim-dev-admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ senha_bootstrap: claimPasswordInput }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data?.mensagem ?? 'Falha ao registrar bootstrap administrativo local.');
+        return;
+      }
+      setClaimMessage(
+        'Credencial de bootstrap registrada em memória (scrypt). Use-a abaixo para abrir sessão privilegiada.',
+      );
+      setDevSecretInput(claimPasswordInput);
+      setClaimPasswordInput('');
+      await loadHealth();
+    } catch {
+      setAuthError('Falha de rede ao registrar bootstrap administrativo local.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
   const handleOpenDevSession = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -299,12 +344,22 @@ export default function App() {
           {health && (
             <dl className="divide-y divide-slate-100 rounded-md border border-slate-200 bg-slate-50 px-4 py-1 text-xs">
               <div className="py-2 flex justify-between gap-4">
-                <dt className="text-slate-500">Ambiente do servidor</dt>
+                <dt className="text-slate-500">Perfil do servidor</dt>
                 <dd className="font-mono font-medium text-slate-900">{health.ambiente}</dd>
               </div>
               <div className="py-2 flex justify-between gap-4">
-                <dt className="text-slate-500">Provedor de autenticação</dt>
-                <dd className="font-mono text-slate-900">{health.autenticacao_provedor}</dd>
+                <dt className="text-slate-500">Modo de bootstrap</dt>
+                <dd className="font-mono text-slate-900">{health.auth_bootstrap_modo}</dd>
+              </div>
+              <div className="py-2 flex justify-between gap-4">
+                <dt className="text-slate-500">Funções privilegiadas</dt>
+                <dd
+                  className={`font-medium ${
+                    health.privileged_roles_enabled ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {health.privileged_roles_enabled ? 'Protegidas por credencial' : 'Bloqueadas'}
+                </dd>
               </div>
               <div className="py-2 flex justify-between gap-4">
                 <dt className="text-slate-500">Homologação para produção</dt>
@@ -312,13 +367,58 @@ export default function App() {
                   {health.producao_homologada ? 'Homologado' : 'Não homologado'}
                 </dd>
               </div>
-              <div className="py-2 flex justify-between gap-4">
-                <dt className="text-slate-500">Controles de simulação</dt>
-                <dd className="text-slate-900">
-                  {health.simulacao_habilitada ? 'Habilitados (desenvolvimento)' : 'Desabilitados'}
-                </dd>
-              </div>
             </dl>
+          )}
+
+          {health && health.ambiente === 'preview_externo' && !health.privileged_roles_enabled && (
+            <div className="rounded-md border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 leading-5">
+              Em <span className="font-mono">preview_externo</span> sem{' '}
+              <span className="font-mono">GX_DEV_OPERATOR_TOKEN</span> (&ge; 16 caracteres)
+              definido no servidor, funções privilegiadas permanecem bloqueadas. Somente acesso de
+              leitura (<span className="font-mono">observador</span>) está disponível.
+            </div>
+          )}
+
+          {claimMessage && (
+            <p className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+              {claimMessage}
+            </p>
+          )}
+
+          {health && health.dev_admin_claim_allowed && (
+            <form
+              onSubmit={handleClaimLocalAdmin}
+              className="rounded-md border border-slate-200 bg-slate-50 p-4 space-y-3"
+            >
+              <div className="space-y-0.5">
+                <p className="text-xs font-semibold text-slate-800">
+                  Bootstrap administrativo único (somente loopback local)
+                </p>
+                <p className="text-xs text-slate-600 leading-5">
+                  Defina uma senha temporária em memória (&ge; 12 caracteres) para liberar funções
+                  privilegiadas nesta estação sem gravar nada em disco.
+                </p>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="password"
+                  required
+                  minLength={12}
+                  value={claimPasswordInput}
+                  onChange={(e) => setClaimPasswordInput(e.target.value)}
+                  placeholder="Senha temporária (&ge; 12 chars)"
+                  autoComplete="new-password"
+                  className="flex-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono text-slate-900"
+                />
+                <button
+                  type="submit"
+                  disabled={authBusy}
+                  className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                >
+                  Registrar bootstrap
+                </button>
+              </div>
+            </form>
           )}
 
           {health && !health.auth_dev_bootstrap_enabled ? (
@@ -348,7 +448,7 @@ export default function App() {
 
               <div className="space-y-1.5">
                 <label htmlFor="gx-role-select" className="block text-xs font-medium text-slate-700">
-                  Função (RBAC) para validação local
+                  Função (RBAC) permitida pelo servidor
                 </label>
                 <select
                   id="gx-role-select"
@@ -356,7 +456,9 @@ export default function App() {
                   onChange={(e) => setRoleInput(e.target.value as OperatorRole)}
                   className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
                 >
-                  {ROLE_OPTIONS.map((opt) => (
+                  {ROLE_OPTIONS.filter(
+                    (opt) => !health || health.allowed_roles.includes(opt.value),
+                  ).map((opt) => (
                     <option key={opt.value} value={opt.value}>
                       {opt.label}
                     </option>
@@ -367,13 +469,18 @@ export default function App() {
                 </p>
               </div>
 
-              {health?.requires_dev_secret && (
+              {(health?.requires_dev_secret ||
+                (health?.dev_admin_claimed &&
+                  (roleInput === 'aprovador_humano' ||
+                    roleInput === 'administrador_governanca'))) && (
                 <div className="space-y-1.5">
                   <label
                     htmlFor="gx-dev-secret"
                     className="block text-xs font-medium text-slate-700"
                   >
-                    Token de bootstrap de desenvolvimento (GX_DEV_OPERATOR_TOKEN)
+                    {health?.requires_dev_secret
+                      ? 'Token de bootstrap (GX_DEV_OPERATOR_TOKEN)'
+                      : 'Senha de bootstrap registrada em memória'}
                   </label>
                   <input
                     id="gx-dev-secret"

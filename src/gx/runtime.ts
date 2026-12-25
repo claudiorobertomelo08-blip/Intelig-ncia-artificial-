@@ -36,7 +36,7 @@ import { IsolatedMemoryBoundary } from './layers/08-memoria-conhecimento.ts';
 import { ControlledToolRegistry } from './layers/09-ferramentas.ts';
 import { SanitizedAuditLog } from './layers/10-auditoria-validacao.ts';
 
-export const FOUNDATION_VERSION = '0.1.1-missao-01-hardened';
+export const FOUNDATION_VERSION = '0.1.2-missao-01-hardened';
 
 export class GxEngine {
   readonly serverConfig: GxServerConfig;
@@ -64,7 +64,7 @@ export class GxEngine {
     const ambiente: DeploymentEnv = this.serverConfig.ambiente;
     if (options?.authProvider) {
       this.authProvider = options.authProvider;
-    } else if (ambiente === 'desenvolvimento') {
+    } else if (ambiente === 'desenvolvimento' || ambiente === 'preview_externo') {
       this.authProvider = new LocalDevSessionAuthProvider({
         ambiente,
         sessionTtlMs: this.serverConfig.authSessionTtlMs,
@@ -118,8 +118,15 @@ export class GxEngine {
       versao_contrato: 'gx-v1-foundation',
       ambiente_servidor: this.serverConfig.ambiente,
       simulacao_habilitada: this.serverConfig.simulationControlsEnabled,
+      trusted_proxies_ativos: this.serverConfig.trustedProxies.length > 0,
       autenticacao_provedor: this.authProvider.nome,
       autenticacao_producao_homologada: this.authProvider.homologadoParaProducao,
+      auth_bootstrap_modo:
+        this.authProvider instanceof LocalDevSessionAuthProvider
+          ? this.authProvider.getBootstrapMode()
+          : this.authProvider instanceof UnconfiguredProductionAuthProvider
+            ? 'producao_nao_configurada'
+            : 'externo',
       runtime_modo: this.orchestrator.getRuntimeMode(),
       runtime_pilar: 'Ollama',
       modelo_referencia: 'qwen3:8b',

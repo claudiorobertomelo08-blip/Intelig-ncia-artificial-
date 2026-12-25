@@ -4,10 +4,12 @@
  * Interface central versionada: /api/gx/v1/*
  * - Autenticação e autorização centralizadas em todas as rotas operacionais e administrativas.
  * - Negação por padrão (fail-closed) fora de sessão válida.
+ * - Sessões privilegiadas (aprovador_humano / administrador_governanca) bloqueadas sem
+ *   bootstrap seguro (GX_DEV_OPERATOR_TOKEN ou claim único scrypt em loopback local).
+ * - Confiança explícita em proxies (X-Forwarded-* ignorado fora de GX_TRUSTED_PROXIES).
  * - Não expõe o endpoint do Ollama diretamente (RN-GX-160).
  * - Não utiliza chaves de API comerciais externas de IA (RN-GX-161).
  * - Não persiste dados em banco nem ativa monitoramento contínuo.
- * - Mantém todas as validações, identidade e políticas no backend, fora do navegador.
  */
 
 import fs from 'node:fs';
@@ -22,6 +24,7 @@ import { GxEngine } from './src/gx/runtime.ts';
 import {
   LocalDevSessionAuthProvider,
   ROLE_PERMISSIONS,
+  isLoopbackSocketAddress,
   operatorHasPermission,
   validateRequestHostAndOrigin,
 } from './src/gx/security/operator-auth.ts';
@@ -54,7 +57,6 @@ const engine = new GxEngine();
 assertStartupPolicy(engine.serverConfig, engine.authProvider.homologadoParaProducao);
 
 const PORT = engine.serverConfig.port;
-
 const VALID_ROLES = new Set<string>(Object.keys(ROLE_PERMISSIONS));
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -67,19 +69,14 @@ function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>)
 
 function shouldAllowManagedPreviewBind(): boolean {
   if (process.env.GX_BIND_HOST && process.env.GX_BIND_HOST.trim().length > 0) return false;
-  if (engine.serverConfig.ambiente !== 'desenvolvimento') return false;
-  const appUrl = (process.env.APP_URL ?? '').trim();
-  if (!appUrl || appUrl.includes('MY_APP_URL')) return false;
-  try {
-    const host = new URL(appUrl).hostname.toLowerCase();
-    return host !== 'localhost' && host !== '127.0.0.1' && host !== '::1';
-  } catch {
-    return false;
-  }
+  return engine.serverConfig.ambiente === 'preview_externo';
 }
 
-// Confiança controlada em proxy reverso do ambiente
-app.set('trust proxy', 1);
+// Confiança explícita em proxies reversos (padrão: false fora de preview_externo)
+app.set(
+  'trust proxy',
+  engine.serverConfig.trustedProxies.length > 0 ? engine.serverConfig.trustedProxies : false,
+);
 app.disable('x-powered-by');
 
 // Limite conservador de corpo JSON para impedir abuso de memória
@@ -90,7 +87,8 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('X-GX-Boundary', 'missao-01-hardened');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   next();
 });
 
@@ -106,15 +104,21 @@ app.all(
   },
 );
 
-// Rate limit leve em memória (janela deslizante de 60s) para /api/gx/v1/*
-const rateBuckets = new Map<string, number[]>();
+// Rate limit leve em memória (janela deslizante de 60s)
 const RATE_WINDOW_MS = 60_000;
+const apiRateBuckets = new Map<string, number[]>();
+const authRateBuckets = new Map<string, number[]>();
 
-function checkRateLimit(req: Request, res: Response, next: NextFunction): void {
-  const ip = (req.ip || req.socket.remoteAddress || 'local').slice(0, 64);
+function applySlidingRateLimit(
+  bucketMap: Map<string, number[]>,
+  maxRequests: number,
+  key: string,
+  res: Response,
+  next: NextFunction,
+): void {
   const now = Date.now();
-  const hits = (rateBuckets.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
-  if (hits.length >= engine.serverConfig.rateLimitPerMinute) {
+  const hits = (bucketMap.get(key) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (hits.length >= maxRequests) {
     res.setHeader('Retry-After', '60');
     res.status(429).json({
       codigo: 'limite_tecnico',
@@ -123,15 +127,25 @@ function checkRateLimit(req: Request, res: Response, next: NextFunction): void {
     return;
   }
   hits.push(now);
-  rateBuckets.set(ip, hits);
-  if (rateBuckets.size > 256) {
-    const oldestKey = rateBuckets.keys().next().value;
-    if (typeof oldestKey === 'string') rateBuckets.delete(oldestKey);
+  bucketMap.set(key, hits);
+  if (bucketMap.size > 256) {
+    const oldestKey = bucketMap.keys().next().value;
+    if (typeof oldestKey === 'string') bucketMap.delete(oldestKey);
   }
   next();
 }
 
-// Validação de Host e Origin para todas as rotas /api/gx/v1/*
+function checkRateLimit(req: Request, res: Response, next: NextFunction): void {
+  const ip = (req.ip || req.socket.remoteAddress || 'local').slice(0, 64);
+  applySlidingRateLimit(apiRateBuckets, engine.serverConfig.rateLimitPerMinute, ip, res, next);
+}
+
+function checkAuthRateLimit(req: Request, res: Response, next: NextFunction): void {
+  const ip = (req.ip || req.socket.remoteAddress || 'local').slice(0, 64);
+  applySlidingRateLimit(authRateBuckets, engine.serverConfig.authRateLimitPerMinute, ip, res, next);
+}
+
+// Validação de Host, Origin e proxy confiável para todas as rotas /api/gx/v1/*
 function checkHostAndOrigin(req: Request, res: Response, next: NextFunction): void {
   const verdict = validateRequestHostAndOrigin({
     method: req.method,
@@ -143,6 +157,9 @@ function checkHostAndOrigin(req: Request, res: Response, next: NextFunction): vo
     originHeader: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
     refererHeader: typeof req.headers.referer === 'string' ? req.headers.referer : undefined,
     allowedHosts: engine.serverConfig.allowedHosts,
+    socketRemoteAddress: req.socket.remoteAddress,
+    trustedProxies: engine.serverConfig.trustedProxies,
+    requireOriginOnMutation: false,
   });
 
   if (!verdict.ok) {
@@ -156,6 +173,7 @@ function checkHostAndOrigin(req: Request, res: Response, next: NextFunction): vo
       motivo_codigo: 'host_ou_origem_bloqueada',
       detalhes: {
         motivo: verdict.motivo.slice(0, 120),
+        proxy_confiavel: verdict.trustedProxyUsed,
       },
     });
     res.status(403).json({
@@ -224,29 +242,112 @@ function requirePermission(permission: OperatorPermission) {
 
 app.use('/api/gx/v1', checkHostAndOrigin, checkRateLimit);
 
-// Endpoint público mínimo de disponibilidade (sem dados sensíveis internos)
+// Endpoint público mínimo de disponibilidade (sem detalhes internos sensíveis)
 app.get('/api/gx/v1/health', (_req: Request, res: Response) => {
   const isDevSessionProvider = engine.authProvider instanceof LocalDevSessionAuthProvider;
+  const envAllowed =
+    engine.serverConfig.ambiente === 'desenvolvimento' ||
+    engine.serverConfig.ambiente === 'preview_externo';
+
   res.json({
     ok: true,
     ambiente: engine.serverConfig.ambiente,
-    autenticacao_provedor: engine.authProvider.nome,
-    auth_dev_bootstrap_enabled:
-      engine.serverConfig.ambiente === 'desenvolvimento' && isDevSessionProvider,
+    auth_dev_bootstrap_enabled: envAllowed && isDevSessionProvider,
+    auth_bootstrap_modo: isDevSessionProvider
+      ? engine.authProvider.getBootstrapMode()
+      : 'producao_nao_configurada',
     requires_dev_secret: isDevSessionProvider
       ? engine.authProvider.isConfiguredWithEnvToken()
       : false,
+    dev_admin_claim_allowed: isDevSessionProvider ? engine.authProvider.canClaimLocalAdmin() : false,
+    dev_admin_claimed: isDevSessionProvider ? engine.authProvider.hasClaimedLocalAdmin() : false,
+    privileged_roles_enabled: isDevSessionProvider
+      ? engine.authProvider.arePrivilegedRolesEnabled()
+      : false,
+    allowed_roles: isDevSessionProvider
+      ? engine.authProvider.getAllowedRolesForCurrentState()
+      : [],
     producao_homologada: engine.authProvider.homologadoParaProducao,
     simulacao_habilitada: engine.serverConfig.simulationControlsEnabled,
   });
 });
 
-// Emissão de sessão efêmera EXCLUSIVA de desenvolvimento (403 fora de desenvolvimento)
-app.post('/api/gx/v1/auth/local-session', (req: Request, res: Response) => {
+// Registro único em memória de senha de bootstrap para funções privilegiadas (EXCLUSIVO loopback local)
+app.post('/api/gx/v1/auth/claim-dev-admin', checkAuthRateLimit, (req: Request, res: Response) => {
   if (
     engine.serverConfig.ambiente !== 'desenvolvimento' ||
     !(engine.authProvider instanceof LocalDevSessionAuthProvider)
   ) {
+    res.status(403).json({
+      codigo: 'nao_autorizado',
+      mensagem: 'Claim de bootstrap local é proibido fora do ambiente desenvolvimento loopback.',
+    });
+    return;
+  }
+
+  // Garante origem TCP loopback direta e ausência de cabeçalhos de proxy encaminhados
+  const hasForwardedHeaders = Boolean(
+    req.headers['x-forwarded-for'] || req.headers['x-forwarded-host'],
+  );
+  if (!isLoopbackSocketAddress(req.socket.remoteAddress) || hasForwardedHeaders) {
+    res.status(403).json({
+      codigo: 'nao_autorizado',
+      mensagem: 'Claim de bootstrap administrativo aceito somente por conexão loopback direta.',
+    });
+    return;
+  }
+
+  if (!isPlainObject(req.body)) {
+    res.status(400).json({ codigo: 'contexto_invalido', mensagem: 'Corpo JSON inválido.' });
+    return;
+  }
+
+  const unexpected = hasOnlyKeys(req.body, new Set(['senha_bootstrap']));
+  if (unexpected.length > 0 || typeof req.body.senha_bootstrap !== 'string') {
+    res.status(400).json({
+      codigo: 'contexto_invalido',
+      mensagem: 'Informe exclusivamente senha_bootstrap (texto mínimo de 12 caracteres).',
+    });
+    return;
+  }
+
+  const claim = engine.authProvider.claimLocalAdminPassword(req.body.senha_bootstrap);
+  engine.audit.record({
+    correlation_id: 'auth_bootstrap',
+    tarefa_id: 'auth_claim_dev_admin',
+    evento: 'decisao_administrativa',
+    produto_id: 'governanca_interna',
+    ambiente: engine.serverConfig.ambiente,
+    operacao_id: 'registrar_bootstrap_local_admin',
+    motivo_codigo: claim.ok ? 'claim_scrypt_registrado' : 'claim_recusado',
+    detalhes: {
+      sucesso: claim.ok,
+      status_http: claim.statusCode,
+    },
+  });
+
+  if (!claim.ok) {
+    res.status(claim.statusCode).json({
+      codigo: claim.statusCode === 400 ? 'contexto_invalido' : 'nao_autorizado',
+      mensagem: claim.motivo,
+    });
+    return;
+  }
+
+  res.status(201).json({
+    ok: true,
+    mensagem: claim.motivo,
+    allowed_roles: engine.authProvider.getAllowedRolesForCurrentState(),
+  });
+});
+
+// Emissão de sessão efêmera (EXCLUSIVA de desenvolvimento / preview_externo com política restrita)
+app.post('/api/gx/v1/auth/local-session', checkAuthRateLimit, (req: Request, res: Response) => {
+  const envAllowed =
+    engine.serverConfig.ambiente === 'desenvolvimento' ||
+    engine.serverConfig.ambiente === 'preview_externo';
+
+  if (!envAllowed || !(engine.authProvider instanceof LocalDevSessionAuthProvider)) {
     res.status(403).json({
       codigo: 'nao_autorizado',
       mensagem: 'Emissão de sessão local efêmera é proibida neste ambiente.',
@@ -334,7 +435,7 @@ app.post('/api/gx/v1/auth/local-session', (req: Request, res: Response) => {
     token: issued.token,
     expira_em: issued.expira_em,
     operador: issued.operator,
-    aviso: 'Sessão efêmera exclusiva de desenvolvimento em memória. Não é autenticação de produção.',
+    aviso: 'Sessão efêmera exclusiva de desenvolvimento/preview em memória. Não é autenticação de produção.',
   });
 });
 
@@ -437,7 +538,6 @@ app.post(
       return;
     }
 
-    // Rejeita explicitamente aprovador_ref ou qualquer campo inesperado vindo do cliente
     const unexpected = hasOnlyKeys(req.body, new Set(['aprovado', 'justificativa']));
     if (unexpected.length > 0) {
       res.status(400).json({
@@ -749,8 +849,8 @@ app.all('/api/*', (_req: Request, res: Response) => {
   });
 });
 
-// Tratamento de JSON malformado
-app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+// Tratamento sanitizado de erros (sem vazar stack trace ou detalhes internos)
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
   if (err && typeof err === 'object' && 'type' in err && err.type === 'entity.parse.failed') {
     res.status(400).json({
       codigo: 'contexto_invalido',
@@ -762,6 +862,13 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     res.status(413).json({
       codigo: 'limite_tecnico',
       mensagem: 'Corpo JSON excedeu o limite técnico de 64 KB.',
+    });
+    return;
+  }
+  if (req.path.startsWith('/api/')) {
+    res.status(500).json({
+      codigo: 'erro_interno',
+      mensagem: 'Erro interno tratado sem exposição de detalhes.',
     });
     return;
   }
@@ -814,7 +921,7 @@ async function startServer() {
     );
     if (managedPreviewBind) {
       console.log(
-        'AVISO: Bind 0.0.0.0 aplicado somente para preview de desenvolvimento gerenciado (Host/Origin + Bearer ativos).',
+        'AVISO: Perfil preview_externo detectado — funções privilegiadas exigem GX_DEV_OPERATOR_TOKEN (>= 16 chars).',
       );
     }
     if (!engine.authProvider.homologadoParaProducao) {

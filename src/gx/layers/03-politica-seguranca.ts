@@ -19,7 +19,10 @@ import type {
 const SECRET_PATTERNS: ReadonlyArray<{ nome: string; regex: RegExp }> = [
   { nome: 'chave_api_google', regex: /\bAIza[0-9A-Za-z_-]{20,}\b/ },
   { nome: 'chave_api_sk', regex: /\bsk-[0-9A-Za-z_-]{16,}\b/ },
-  { nome: 'token_github', regex: /\bghp_[0-9A-Za-z]{20,}\b/ },
+  { nome: 'token_github', regex: /\b(?:ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{22,})\b/ },
+  { nome: 'chave_aws', regex: /\bAKIA[0-9A-Z]{16}\b/ },
+  { nome: 'token_sessao_gx', regex: /\bgxd_[a-f0-9]{36}\.[a-f0-9]{24}\b/i },
+  { nome: 'token_jwt', regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
   { nome: 'chave_privada_pem', regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
   { nome: 'atribuicao_credencial', regex: /\b([A-Z0-9_]*API_KEY|SECRET_KEY|PASSWORD|SENHA|ACCESS_TOKEN)\s*[:=]\s*["']?[^\s"']{6,}/i },
   { nome: 'bearer_token', regex: /\bBearer\s+[A-Za-z0-9._-]{20,}\b/i },

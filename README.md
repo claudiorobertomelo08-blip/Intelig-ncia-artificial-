@@ -4,9 +4,33 @@ Infraestrutura central de inteligência do Grupo X: uma inteligência própria, 
 
 ## Finalidade deste repositório
 
-Este repositório é o **registro oficial versionado** do pacote documental integral da GX-IA-EX, aprovado formalmente pelo fundador em 25/12/2026 após concepção, arquitetura, documentação, harmonização e auditoria independente. A fonte de concepção e das decisões é o projeto no Notion (GX-IA-EX — Inteligência Própria); este GitHub guarda a versão aprovada, com histórico.
+Este repositório (`claudiorobertomelo08-blip/Intelig-ncia-artificial-`) é o repositório operacional oficial de código e documentação da **GX-IA-EX — Inteligência Própria**. O pacote documental integral aprovado formalmente pelo fundador em 25/12/2026 (origem: `claudiorobertomelo08-blip/GX-ia-ex-`, `main @ 4bb4473`) está preservado integralmente na pasta `docs/` (capítulos `00` a `18` e `registro-de-transferencia.md`).
 
-> **Documentação aprovada não significa sistema implementado.** Nada aqui foi programado, instalado ou colocado em produção. O desenvolvimento é etapa posterior e depende de autorização expressa do fundador.
+> **Estado atual (Missão 01 — Fundação Técnica, `0.1.2-missao-01-hardened`):** a fundação arquitetural de 10 camadas, a API protegida `/api/gx/v1/*`, a fronteira de segurança/RBAC/proxy e o console local de inspeção estão implementados e testados internamente com dados sintéticos. **Este sistema ainda NÃO está pronto para produção nem para exposição pública**, não possui provedor corporativo de autenticação homologado nem Ollama + `qwen3:8b` executados em hardware privado real.
+
+Este repositório é mantido **intencionalmente público** nesta fase por decisão expressa do fundador — nenhuma senha, token, chave privada, credencial ou dado pessoal real deve ser incluído. A sincronização oficial no GitHub é conduzida diretamente pelo fundador.
+
+## Como executar localmente (Missão 01)
+
+```bash
+bun install --frozen-lockfile
+cp .env.example .env
+npm run test:gx
+npm run lint
+npm run build
+npm run dev
+```
+
+Perfis de ambiente suportados (`GX_ENV`): `desenvolvimento`, `preview_externo` (ativado automaticamente quando `APP_URL` não é loopback), `homologacao` e `producao` (*fail-closed* sem provedor real de identidade).
+
+- Em `preview_externo` sem `GX_DEV_OPERATOR_TOKEN` forte (mín. 16 caracteres), somente a função `observador` (somente leitura) é liberada.
+- Em `desenvolvimento` local via loopback sem `GX_DEV_OPERATOR_TOKEN`, funções privilegiadas ficam bloqueadas até a definição de senha administrativa local efêmera (`scrypt`, uso único em memória).
+- Consulte os documentos complementares da Missão 01 em:
+  - [`docs-missao-01/RELATORIO-MISSAO-01.md`](docs-missao-01/RELATORIO-MISSAO-01.md)
+  - [`docs-missao-01/GUIA-PUBLICACAO-HOMOLOGACAO.md`](docs-missao-01/GUIA-PUBLICACAO-HOMOLOGACAO.md)
+  - [`docs-missao-01/PROPOSTA-PROXIMA-ETAPA.md`](docs-missao-01/PROPOSTA-PROXIMA-ETAPA.md)
+
+**Nota sobre `package.json` (`start`):** o script `"start": "node server.ts"` permanece por contrato do ambiente de execução, porém `server.ts` usa sintaxe TypeScript (`declare global`) e exige `tsx` (ex.: `npm run dev`) ou compilação prévia em execução fora desse ambiente.
 
 ## Como navegar
 

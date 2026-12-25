@@ -29,9 +29,11 @@ import { GxEngine } from '../src/gx/runtime.ts';
 import {
   LocalDevSessionAuthProvider,
   UnconfiguredProductionAuthProvider,
+  isPeerTrustedProxy,
   operatorHasPermission,
   validateRequestHostAndOrigin,
 } from '../src/gx/security/operator-auth.ts';
+import { containsSecretPattern, redactSecrets } from '../src/gx/layers/03-politica-seguranca.ts';
 import type { AuthenticatedOperator } from '../src/gx/types/contracts.ts';
 
 function baseRequest(overrides: Record<string, unknown> = {}) {
@@ -472,6 +474,94 @@ describe('GX-IA-EX — Missão 01 (Fundação Técnica endurecida)', () => {
       false,
     );
 
+    // desenvolvimento SEM GX_DEV_OPERATOR_TOKEN: bloqueia funções privilegiadas até claim scrypt
+    const devNoToken = new LocalDevSessionAuthProvider({
+      ambiente: 'desenvolvimento',
+      envToken: null,
+    });
+    assert.equal(
+      devNoToken.issueSession({ operadorId: 'op_01', funcao: 'administrador_governanca' }).ok,
+      false,
+    );
+    assert.equal(
+      devNoToken.issueSession({ operadorId: 'op_01', funcao: 'aprovador_humano' }).ok,
+      false,
+    );
+    assert.equal(
+      devNoToken.issueSession({ operadorId: 'op_01', funcao: 'observador' }).ok,
+      true,
+    );
+    // Rejeita senha curta, registra claim único scrypt e impede segundo claim
+    assert.equal(devNoToken.claimLocalAdminPassword('curta').ok, false);
+    const claimed = devNoToken.claimLocalAdminPassword('SenhaLocalForte#2026');
+    assert.equal(claimed.ok, true);
+    assert.equal(devNoToken.claimLocalAdminPassword('OutraSenhaForte#2026').statusCode, 409);
+    const wrongPwd = devNoToken.issueSession({
+      operadorId: 'op_adm',
+      funcao: 'administrador_governanca',
+      suppliedSecret: 'errada',
+    });
+    assert.equal(wrongPwd.ok, false);
+    if (!wrongPwd.ok) assert.equal(wrongPwd.statusCode, 401);
+    assert.equal(
+      devNoToken.issueSession({
+        operadorId: 'op_adm',
+        funcao: 'administrador_governanca',
+        suppliedSecret: 'SenhaLocalForte#2026',
+      }).ok,
+      true,
+    );
+
+    // preview_externo SEM GX_DEV_OPERATOR_TOKEN: somente observador; claim bloqueado
+    const previewNoToken = new LocalDevSessionAuthProvider({
+      ambiente: 'preview_externo',
+      envToken: null,
+    });
+    assert.equal(previewNoToken.claimLocalAdminPassword('SenhaLocalForte#2026').statusCode, 403);
+    const prevAdmin = previewNoToken.issueSession({
+      operadorId: 'op_prev',
+      funcao: 'administrador_governanca',
+    });
+    assert.equal(prevAdmin.ok, false);
+    if (!prevAdmin.ok) assert.equal(prevAdmin.statusCode, 403);
+    const prevOp = previewNoToken.issueSession({
+      operadorId: 'op_prev',
+      funcao: 'operador_validacao',
+    });
+    assert.equal(prevOp.ok, false);
+    if (!prevOp.ok) assert.equal(prevOp.statusCode, 403);
+    assert.equal(
+      previewNoToken.issueSession({ operadorId: 'op_prev', funcao: 'observador' }).ok,
+      true,
+    );
+
+    // preview_externo COM token fraco (< 16 chars): bloqueia privilegiado
+    const previewWeak = new LocalDevSessionAuthProvider({
+      ambiente: 'preview_externo',
+      envToken: 'curto123',
+    });
+    const prevWeakAdmin = previewWeak.issueSession({
+      operadorId: 'op_prev',
+      funcao: 'administrador_governanca',
+      suppliedSecret: 'curto123',
+    });
+    assert.equal(prevWeakAdmin.ok, false);
+    if (!prevWeakAdmin.ok) assert.equal(prevWeakAdmin.statusCode, 403);
+
+    // preview_externo COM token forte (>= 16 chars): libera com token correto
+    const previewStrong = new LocalDevSessionAuthProvider({
+      ambiente: 'preview_externo',
+      envToken: 'token-preview-externo-forte-2026',
+    });
+    assert.equal(
+      previewStrong.issueSession({
+        operadorId: 'op_prev',
+        funcao: 'administrador_governanca',
+        suppliedSecret: 'token-preview-externo-forte-2026',
+      }).ok,
+      true,
+    );
+
     const prodAuth = new UnconfiguredProductionAuthProvider();
     assert.equal(prodAuth.homologadoParaProducao, false);
     const prodRes = prodAuth.authenticate('Bearer qualquer');
@@ -499,6 +589,54 @@ describe('GX-IA-EX — Missão 01 (Fundação Técnica endurecida)', () => {
         true,
       );
     });
+
+    // Host/Origin e confiança estrita em X-Forwarded-Host
+    assert.equal(isPeerTrustedProxy('203.0.113.10', ['loopback']), false);
+    assert.equal(isPeerTrustedProxy('127.0.0.1', ['loopback']), true);
+    assert.equal(isPeerTrustedProxy('::ffff:127.0.0.1', ['loopback']), true);
+
+    // Peer NÃO confiável enviando X-Forwarded-Host forjado NÃO pode contornar Host
+    assert.equal(
+      validateRequestHostAndOrigin({
+        method: 'POST',
+        hostHeader: 'evil.example',
+        forwardedHostHeader: 'localhost',
+        originHeader: 'http://localhost',
+        refererHeader: undefined,
+        allowedHosts: ['127.0.0.1', 'localhost'],
+        socketRemoteAddress: '203.0.113.10',
+        trustedProxies: ['loopback'],
+      }).ok,
+      false,
+    );
+
+    // Peer confiável com X-Forwarded-Host válido funciona; multi-valor ambíguo bloqueado
+    assert.equal(
+      validateRequestHostAndOrigin({
+        method: 'POST',
+        hostHeader: '127.0.0.1:3000',
+        forwardedHostHeader: 'preview.exemplo.invalid',
+        originHeader: 'https://preview.exemplo.invalid',
+        refererHeader: undefined,
+        allowedHosts: ['127.0.0.1', 'preview.exemplo.invalid'],
+        socketRemoteAddress: '127.0.0.1',
+        trustedProxies: ['loopback'],
+      }).ok,
+      true,
+    );
+    assert.equal(
+      validateRequestHostAndOrigin({
+        method: 'POST',
+        hostHeader: '127.0.0.1:3000',
+        forwardedHostHeader: 'preview.exemplo.invalid, evil.example',
+        originHeader: 'https://preview.exemplo.invalid',
+        refererHeader: undefined,
+        allowedHosts: ['127.0.0.1', 'preview.exemplo.invalid'],
+        socketRemoteAddress: '127.0.0.1',
+        trustedProxies: ['loopback'],
+      }).ok,
+      false,
+    );
 
     assert.equal(
       validateRequestHostAndOrigin({
@@ -542,6 +680,18 @@ describe('GX-IA-EX — Missão 01 (Fundação Técnica endurecida)', () => {
         refererHeader: undefined,
         allowedHosts: ['127.0.0.1', 'localhost'],
       }).ok,
+      true,
+    );
+
+    // Padrões ampliados de segredos C4 (token GX, GitHub PAT, AWS key, JWT)
+    assert.equal(
+      containsSecretPattern(`gxd_${'a'.repeat(36)}.${'b'.repeat(24)}`),
+      'token_sessao_gx',
+    );
+    assert.equal(containsSecretPattern(`github_pat_${'A'.repeat(26)}`), 'token_github');
+    assert.equal(containsSecretPattern('AKIAIOSFODNN7EXAMPLE'), 'chave_aws');
+    assert.equal(
+      redactSecrets(`tok=gxd_${'a'.repeat(36)}.${'b'.repeat(24)}`).includes('[REDACTED_C4]'),
       true,
     );
   });
@@ -654,6 +804,28 @@ describe('GX-IA-EX — Missão 01 (Fundação Técnica endurecida)', () => {
     engine.policy.updateKillSwitch({ global: true, motivo: 'Pausa sintética' });
     const killed = await engine.orchestrator.submit(baseRequest());
     assert.equal(killed.estado, 'indisponivel');
+
+    // Reavaliação de kill switch em tarefa Classe B já pausada antes da aprovação
+    engine.policy.updateKillSwitch({ global: false, motivo: '' });
+    const pausedBeforeKill = await engine.orchestrator.submit(classBRequest());
+    assert.equal(pausedBeforeKill.estado_tarefa, 'AguardandoAprovacao');
+    engine.policy.updateKillSwitch({ global: true, motivo: 'Bloqueio pós-pausa' });
+    const approver = makeOperator('aprov_ks', 'aprovador_humano', [
+      'status:read',
+      'tasks:read',
+      'tasks:approve_class_b',
+      'audit:read',
+    ]);
+    const blockedAfterApproval = await engine.orchestrator.resolveHumanApproval(
+      pausedBeforeKill.tarefa_id,
+      approver,
+      { aprovado: true, justificativa: 'Aprovado durante kill switch ativo.' },
+    );
+    assert.equal(blockedAfterApproval.ok, true);
+    if (blockedAfterApproval.ok) {
+      assert.equal(blockedAfterApproval.response.estado, 'indisponivel');
+      assert.equal(blockedAfterApproval.response.estado_tarefa, 'Recusada');
+    }
     engine.policy.updateKillSwitch({ global: false, motivo: '' });
 
     await engine.orchestrator.submit(baseRequest({ simulacao: { forcar_falha_runtime: true } }));
